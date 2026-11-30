@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import register, { addedComments, applyEdits, decide } from "./no-comments.ts";
+import register, { addedComments, applyEdits, commentLines, decide } from "./no-comments.ts";
 
 const added = (after: string, path: string, before = "") => addedComments(before, after, path);
 
@@ -231,4 +232,194 @@ test("PI_NO_COMMENTS=0 turns the extension off", () => {
     delete process.env.PI_NO_COMMENTS;
   }
   assert.equal(handlers.tool_call, undefined);
+});
+
+test("a directive word inside prose does not make the comment a directive", () => {
+  const text = "// we avoid @ts-ignore here\n// the Copyright holder asked\n// pragmatic: see pragma\n// nolint means we skip it\n";
+  assert.equal(added(text, "a.go").length, 4);
+});
+
+test("a comment that starts with a number is not a version pin", () => {
+  assert.deepEqual(added("# 3 retries because the API is flaky\nx = 1\n", "a.py"), ["# 3 retries because the API is flaky"]);
+  assert.deepEqual(added("a: 1 # 10 seconds is the SLA\n", "a.yml"), ["# 10 seconds is the SLA"]);
+});
+
+test("a directive and a prose comment on one line: the prose is still flagged", () => {
+  assert.deepEqual(added("/* why */ foo(); // eslint-disable-line\n", "a.ts"), ["/* why */"]);
+});
+
+test("more tool-read lines are allowed", () => {
+  assert.deepEqual(added("#!/usr/bin/env nix-shell\n#! nix-shell -i bash -p jq\necho\n", "a.sh"), []);
+  assert.deepEqual(added("image: x:1 # renovate: datasource=docker\n# yamllint disable-line rule:line-length\n", "a.yaml"), []);
+  assert.deepEqual(added("# hadolint ignore=DL3008\nRUN x\n", "Dockerfile"), []);
+  assert.deepEqual(added("x # rubocop:disable Style/Foo\n", "a.rb"), []);
+  assert.deepEqual(added("import a  # isort: skip\n# flake8: noqa\n", "a.py"), []);
+  assert.deepEqual(added("//lint:ignore SA1019 x\n//export Foo\n// #cgo LDFLAGS: -lm\nx() // NOLINT\n// NOLINTNEXTLINE\n", "a.go"), []);
+  assert.deepEqual(added("/* eslint-env node */\n/* global foo */\nconst a = /*#__PURE__*/ f();\nimport(/* webpackChunkName: \"x\" */ \"y\");\nimport(/* @vite-ignore */ u);\n// @vitest-environment jsdom\n// #region setup\n// #endregion\n", "a.ts"), []);
+  assert.deepEqual(added("{-# LANGUAGE GADTs #-}\nmodule M where\n", "M.hs"), []);
+});
+
+test("a JSX closing tag does not start a regex", () => {
+  assert.deepEqual(added("return <li>a</li>; // why\n", "x.tsx"), ["// why"]);
+  assert.deepEqual(added("const e = <Foo>x</Foo>;\n// next\n", "x.tsx"), ["// next"]);
+});
+
+test("a URL in JSX text is not a comment", () => {
+  assert.deepEqual(added("const a = <p>http://localhost:3000</p>;\n", "a.tsx"), []);
+});
+
+test("SCSS and Less have // comments, but not inside url()", () => {
+  assert.deepEqual(added("a { color: red; }\n// note\n", "a.scss"), ["// note"]);
+  assert.deepEqual(added("// note\n", "a.less"), ["// note"]);
+  assert.deepEqual(added("a { b: url(http://x/y.png); c: url(//cdn/z.png); }\n", "a.scss"), []);
+});
+
+test("triple-quoted text blocks are strings in Java, Kotlin and Swift", () => {
+  assert.deepEqual(added('String s = """\n    // not comment\n    http://x\n    """;\n// real\n', "A.java"), ["// real"]);
+  assert.deepEqual(added('val s = """\n  // sql\n"""\n', "A.kt"), []);
+  assert.deepEqual(added('let s = """\n// x\n"""\n', "a.swift"), []);
+});
+
+test("Rust lifetimes are not char literals", () => {
+  assert.deepEqual(added('static X: &\'static str = "a"; // real\n', "a.rs"), ["// real"]);
+  assert.deepEqual(added("struct S<'a> { // real\n  x: &'a str,\n}\n", "a.rs"), ["// real"]);
+  assert.deepEqual(added("let c = '/'; let d = '\\''; // real\n", "a.rs"), ["// real"]);
+});
+
+test("C++ digit separators do not open a string", () => {
+  assert.deepEqual(added("int n = 1'000'000; // real\n", "a.cpp"), ["// real"]);
+});
+
+test("Nix escapes inside '' strings do not close the string", () => {
+  assert.deepEqual(added("x = ''\n  echo ''${y}  # in\n'';\n# real\n", "a.nix"), ["# real"]);
+  assert.deepEqual(added("x = ''\n  a '''b # in\n'';\n# real\n", "a.nix"), ["# real"]);
+});
+
+test("here-strings and arithmetic shifts are not heredocs", () => {
+  assert.deepEqual(added("cat <<< hello\n# real\n", "a.sh"), ["# real"]);
+  assert.deepEqual(added("n=$(( 1 << width ))\n# real\n", "a.sh"), ["# real"]);
+});
+
+test("a backslash-quoted heredoc is a heredoc", () => {
+  assert.deepEqual(added("cat <<\\EOF\n# body\nEOF\n", "a.sh"), []);
+});
+
+test("Ruby and Perl heredoc bodies are not comments", () => {
+  assert.deepEqual(added("x = <<~EOS\n  # heading\nEOS\n# real\n", "a.rb"), ["# real"]);
+  assert.deepEqual(added("print <<EOT;\n# body\nEOT\n", "a.pl"), []);
+});
+
+test("Terraform heredocs are not comments", () => {
+  assert.deepEqual(added('a = <<-EOT\n  # body\n  EOT\n# real\n', "main.tf"), ["# real"]);
+});
+
+test("YAML: a block scalar under a list item ends at the key's indent", () => {
+  assert.deepEqual(added("steps:\n- run: |\n    echo\n  # real\n  name: x\n", "w.yml"), ["# real"]);
+});
+
+test("YAML: an apostrophe inside a plain value does not hide a trailing comment", () => {
+  assert.deepEqual(added("title: it's ok # note\nb: 'quoted # not'\n", "a.yaml"), ["# note"]);
+});
+
+test("Haskell: {- -} comments, primes in names, and the --> operator", () => {
+  assert.deepEqual(added("{- note -}\nf = 1\n", "a.hs"), ["{- note -}"]);
+  assert.deepEqual(added("g = foldl' f 0 xs -- note\n", "a.hs"), ["-- note"]);
+  assert.deepEqual(added("a --> b = 1\n", "a.hs"), []);
+});
+
+test("Lua: --[[ ]] block comments, and escaped quotes in strings", () => {
+  assert.deepEqual(added("--[[ one\ntwo ]]\nx = 1\n", "a.lua"), ["--[[ one", "two ]]"]);
+  assert.deepEqual(added('print("\\"") -- note\n', "a.lua"), ["-- note"]);
+});
+
+test("TOML and HTML comments are found", () => {
+  assert.deepEqual(added('a = "# not"\n# real\n', "a.toml"), ["# real"]);
+  assert.deepEqual(added("<p>x</p>\n<!-- real -->\n", "a.html"), ["<!-- real -->"]);
+});
+
+test("a script with no extension is checked by its shebang", () => {
+  assert.deepEqual(added("#!/bin/sh\n# why\nls\n", "bin/run"), ["# why"]);
+  assert.deepEqual(added("#!/usr/bin/env python3\n# why\n", "tool"), ["# why"]);
+  assert.deepEqual(added("no shebang\n# x\n", "notes"), []);
+});
+
+test("CRLF files: a multi-line edit written with LF is still checked", () => {
+  const cwd = scratch({ "crlf.ts": "a();\r\nb();\r\n" });
+  const result = decide("edit", { path: "crlf.ts", edits: [{ oldText: "a();\nb();", newText: "a();\n// new\nb();" }] }, cwd);
+  assert.equal(result?.block, true);
+});
+
+test("a BOM at the start of the file does not hide a comment", () => {
+  const cwd = scratch({ "b.ts": "\uFEFFconst a = 1;\n" });
+  const result = decide("edit", { path: "b.ts", edits: [{ oldText: "const a = 1;", newText: "// x\nconst a = 1;" }] }, cwd);
+  assert.equal(result?.block, true);
+});
+
+test("an edit Pi matches only fuzzily (trailing spaces) is still checked", () => {
+  const cwd = scratch({ "t.ts": "const a = 1;   \nconst b = 2;\n" });
+  const result = decide("edit", { path: "t.ts", edits: [{ oldText: "const a = 1;\nconst b = 2;", newText: "const a = 1;\n// x\nconst b = 2;" }] }, cwd);
+  assert.equal(result?.block, true);
+});
+
+test("an edit whose oldText is nowhere in the file is left to Pi", () => {
+  const cwd = scratch({ "m.ts": "const a = 1;\n" });
+  assert.equal(decide("edit", { path: "m.ts", edits: [{ oldText: "missing", newText: "// x" }] }, cwd), undefined);
+});
+
+test("@ and ~ paths are resolved the way Pi does", () => {
+  const cwd = scratch({ "a.ts": "// existing\nx();\n" });
+  assert.equal(decide("write", { path: "@a.ts", content: "// existing\nx();\ny();\n" }, cwd), undefined);
+  assert.equal(decide("edit", { path: "@a.ts", edits: [{ oldText: "x();", newText: "x(); // new" }] }, cwd)?.block, true);
+});
+
+test("a FIFO or other non-regular file is not read", () => {
+  const cwd = scratch({});
+  execFileSync("mkfifo", [join(cwd, "job.sh")]);
+  assert.equal(decide("write", { path: "job.sh", content: "# x\n" }, cwd), undefined);
+});
+
+test("a very large file is not scanned", () => {
+  const cwd = scratch({});
+  const big = "x = 1\n".repeat(600_000) + "# x\n";
+  assert.equal(decide("write", { path: "big.py", content: big }, cwd), undefined);
+});
+
+test("a long minified line scans in linear time", () => {
+  const started = performance.now();
+  commentLines("x=1;/a/.test(y);a = b / c;".repeat(20000), "a.js");
+  assert.ok(performance.now() - started < 1500, "took too long");
+});
+
+test("a malformed edits input is allowed through", () => {
+  const cwd = scratch({ "a.ts": "x\n" });
+  assert.equal(decide("edit", { path: "a.ts", edits: "nope" }, cwd), undefined);
+  assert.equal(decide("edit", { path: "a.ts", edits: [null] }, cwd), undefined);
+});
+
+test("a moved comment is not new", () => {
+  const cwd = scratch({ "a.ts": "// note\nconst a = 1;\nconst b = 2;\n" });
+  const result = decide("edit", { path: "a.ts", edits: [{ oldText: "// note\nconst a = 1;\nconst b = 2;", newText: "const a = 1;\n// note\nconst b = 2;" }] }, cwd);
+  assert.equal(result, undefined);
+});
+
+test("gosec's #nosec is allowed", () => {
+  assert.deepEqual(added("b, err := os.ReadFile(fp) // #nosec G304\n", "a.go"), []);
+});
+
+test("a char literal that holds a quote does not open a string", () => {
+  assert.deepEqual(added("char q = '\"'; // real\n", "a.c"), ["// real"]);
+});
+
+test("a backslash is literal inside shell single quotes and Go raw strings", () => {
+  assert.deepEqual(added("echo 'C:\\' # real\n", "a.sh"), ["# real"]);
+  assert.deepEqual(added("p := `C:\\` // real\n", "a.go"), ["// real"]);
+});
+
+test("<<WORD inside an open shell string is not a heredoc", () => {
+  assert.deepEqual(added('x="a <<EOF\nb"\n# real\n', "a.sh"), ["# real"]);
+});
+
+test("a version-like comment counts as a pin only after an @ref in YAML", () => {
+  assert.deepEqual(added("retries = 3  # v2\n", "a.py"), ["# v2"]);
+  assert.deepEqual(added("timeout: 30 # v2\n", "a.yml"), ["# v2"]);
 });
