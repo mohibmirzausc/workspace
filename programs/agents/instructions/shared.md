@@ -35,6 +35,20 @@ Use `rg` instead of `grep -r` when searching files. It is faster and skips
 `.worktrees/` or `node_modules/`. Add `--no-ignore` when you need to search
 ignored files. `rg` is installed via `home.nix`.
 
+## Don't write code comments
+
+The team decided to remove comments from code: they go stale and mislead
+agents. Code you write or edit gets no comments.
+
+- Make names, small functions and tests say what the code does. Put the why
+  in the commit message or the PR description.
+- When you change a file, you may delete its comments. Don't reword them: a
+  reworded comment is a new comment.
+- Keep only lines that a tool reads: a shebang, `//go:build`, `@ts-expect-error`,
+  `eslint-disable`, `# shellcheck disable`, `# type: ignore`, `//nolint`, and
+  licence headers.
+- Markdown and other prose files are not code; this rule doesn't apply to them.
+
 ## Work in a git worktree, not the main checkout
 
 Several agents work in the same repos at once. The checkout named after the
