@@ -411,7 +411,7 @@ function reason(path: string, lines: string[]): string {
     shown + more,
     "The team removes code comments: they go stale and mislead agents. Remove these lines and try again.",
     "Let names, small functions and tests say what the code does; put the why in the commit message or PR description.",
-    "Deleting existing comments is fine; rewording one makes a new one.",
+    "Leave existing comments as they are: do not delete or reword them to get past this check (a reworded comment counts as new).",
     "Lines a tool reads are allowed when the comment is only the directive (shebang, //go:build, @ts-expect-error, eslint-disable, # shellcheck disable=, # type: ignore, //nolint, licence headers).",
     "If a flagged line is not a comment (for example text in a string), tell the user.",
   ].join("\n");

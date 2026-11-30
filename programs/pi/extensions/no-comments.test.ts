@@ -473,3 +473,10 @@ test("prose that starts with global, exported or eslint is still a comment", () 
   assert.equal(added("// global flags and set them on context\n// exported fields are cleared\n// eslint is annoying here\n", "a.go").length, 3);
   assert.deepEqual(added("/* global window, document */\n/* exported init */\n/* eslint quotes: [\"error\", \"double\"] */\n// eslint-disable-next-line no-console\n", "a.js"), []);
 });
+
+test("the block reason tells the agent to keep existing comments, not delete them", () => {
+  const cwd = scratch({ "k.ts": "x();\n" });
+  const reason = decide("write", { path: "k.ts", content: "// new\nx();\n" }, cwd)?.reason ?? "";
+  assert.match(reason, /Leave existing comments as they are/);
+  assert.doesNotMatch(reason, /Deleting existing comments is fine/);
+});
