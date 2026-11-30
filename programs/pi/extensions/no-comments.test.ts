@@ -423,3 +423,53 @@ test("a version-like comment counts as a pin only after an @ref in YAML", () => 
   assert.deepEqual(added("retries = 3  # v2\n", "a.py"), ["# v2"]);
   assert.deepEqual(added("timeout: 30 # v2\n", "a.yml"), ["# v2"]);
 });
+
+test("a template literal nested inside ${} does not end the outer template", () => {
+  assert.deepEqual(added("const q = (s) => `'${s.replace(/'/g, `'\\\\''`)}'`;\n// real\n", "a.ts"), ["// real"]);
+  assert.deepEqual(added("const a = `${`a`} //not`;\n", "a.ts"), []);
+  assert.deepEqual(added("const a = `${ {b: 1}.b } //not`;\n// real\n", "a.ts"), ["// real"]);
+});
+
+test("a comment inside ${} is found", () => {
+  assert.deepEqual(added("const a = `x ${/* why */ y}`;\n", "a.ts"), ["/* why */"]);
+});
+
+test("pathological single lines scan fast", () => {
+  for (const [unit, path] of [["''", "a.yaml"], ["'a'", "a.yaml"], ["/[", "a.ts"], [";/", "a.ts"]]) {
+    const started = performance.now();
+    commentLines(unit.repeat(Math.ceil(1_000_000 / unit.length)), path);
+    assert.ok(performance.now() - started < 1500, `${unit} in ${path} took ${Math.round(performance.now() - started)}ms`);
+  }
+});
+
+test("braces inside ${} are counted, so a nested template stays a string", () => {
+  assert.deepEqual(added("const a = `${ {a: 1}['a'] + `x // y` }`;\n", "a.ts"), []);
+});
+
+test("a line full of unclosed regex starts gives up early", () => {
+  const started = performance.now();
+  commentLines("x = /[".repeat(400_000), "a.js");
+  assert.ok(performance.now() - started < 400, `took ${Math.round(performance.now() - started)}ms`);
+});
+
+test("YAML: a bare - | list item keeps its block scalar text", () => {
+  assert.deepEqual(added("args:\n- -c\n- |\n  # shell comment\n  echo\n# real\n", "p.yml"), ["# real"]);
+  assert.deepEqual(added("    args:\n    - |\n      # shell\n    - - >\n        # folded\n# real\n", "p.yml"), ["# real"]);
+});
+
+test("YAML: a block scalar with an anchor or tag keeps its text", () => {
+  assert.deepEqual(added("args:\n- &run |\n  # shell\nb: !!str |\n  # text\n# real\n", "p.yml"), ["# real"]);
+});
+
+test("YAML: quoted strings can span lines", () => {
+  assert.deepEqual(added('a: "# one\\\n  # two"\nb: \'x\n  # y\'\n# real\n', "p.yml"), ["# real"]);
+});
+
+test("YAML: a backslash does not escape inside single quotes", () => {
+  assert.deepEqual(added("a: 'C:\\'  # real\nb: 1\n# also\n", "p.yml"), ["# real", "# also"]);
+});
+
+test("prose that starts with global, exported or eslint is still a comment", () => {
+  assert.equal(added("// global flags and set them on context\n// exported fields are cleared\n// eslint is annoying here\n", "a.go").length, 3);
+  assert.deepEqual(added("/* global window, document */\n/* exported init */\n/* eslint quotes: [\"error\", \"double\"] */\n// eslint-disable-next-line no-console\n", "a.js"), []);
+});

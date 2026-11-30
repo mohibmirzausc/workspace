@@ -31,7 +31,7 @@ const SHELL: Syntax = { line: ["#"], hashNeedsSpace: true, strings: ['"', "'"], 
 const HASH: Syntax = { line: ["#"], hashNeedsSpace: true, strings: ['"', "'"], multiline: [], escapes: true };
 const RUBY: Syntax = { ...HASH, heredoc: "strict" };
 const TERRAFORM: Syntax = { line: ["#", "//"], block: ["/*", "*/"], strings: ['"'], multiline: [], escapes: true, notAfter: ":", heredoc: "strict" };
-const YAML: Syntax = { ...HASH, yaml: true };
+const YAML: Syntax = { ...HASH, multiline: ['"', "'"], noEscapeIn: ["'"], yaml: true };
 const TOML: Syntax = { line: ["#"], strings: ['"""', "'''", '"', "'"], multiline: ['"""', "'''"], escapes: true };
 const NIX: Syntax = { line: ["#"], hashNeedsSpace: true, block: ["/*", "*/"], strings: ["''", '"'], multiline: ["''", '"'], escapes: true, noEscapeIn: ["''"], nixEscapes: true };
 const SQL: Syntax = { line: ["--"], block: ["/*", "*/"], strings: ["'", '"'], multiline: [], escapes: false };
@@ -79,13 +79,15 @@ const WHOLE = [
   /^\/\/go:/,
   /^\/\/(lint:ignore|export|line)\b/,
   /^\/\/\s*\+build\b/,
+  /^\/\*\s*(global|globals|exported)\s[^*]*\*\/$/,
+  /^\/\*\s*eslint\s+[\w@/-]+\s*:.*\*\/$/,
 ];
 
 const BODY = [
   /^@ts-(expect-error|ignore|check|nocheck)\b/,
-  /^(eslint|jshint|jscs)(-|\s|$)/,
+  /^(eslint|jshint|jscs)-(disable|enable|env)\b/,
+  /^jshint\s/,
   /^(biome-ignore|deno-lint-ignore|prettier-ignore)\b/,
-  /^(global|globals|exported)\s/,
   /^nolint(nextline|begin|end)?(:[\w,-]+|\([^)]*\))?(\s+\/\/.*)?$/i,
   /^shellcheck\s+(disable|enable|source|shell)=/,
   /^type:\s*ignore\b/,
@@ -164,6 +166,12 @@ function regexEnd(line: string, start: number): number | undefined {
 const CHAR_LITERAL = /^'(\\.[^'\n]{0,9}|[^\\'\n])'/;
 const HASKELL_SYMBOL = /[!#$%&*+./<=>?@\\^|~:]/;
 
+function blockParentIndent(line: string): number {
+  const prefix = line.match(/^(\s*(?:-\s+)*)/)?.[0] ?? "";
+  if (/^(?:[&!]\S*\s+)*[|>]/.test(line.slice(prefix.length)) && prefix.includes("-")) return prefix.trimEnd().length - 1;
+  return prefix.length;
+}
+
 function indentOf(line: string): number {
   return line.length - line.trimStart().length;
 }
@@ -174,6 +182,7 @@ function scan(text: string, syntax: Syntax): string[] {
   let inString: string | undefined;
   let heredoc: { term: string; indented: boolean } | undefined;
   let yamlIndent: number | undefined;
+  const templates: number[] = [];
   text.split("\n").forEach((rawLine, index) => {
     const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
     if (heredoc) {
@@ -189,6 +198,8 @@ function scan(text: string, syntax: Syntax): string[] {
     const segments: string[] = [];
     let segment = "";
     let code = "";
+    let tail = "";
+    let regexFailures = 0;
     let sawCode = false;
     const closeSegment = () => {
       if (segment.trim()) segments.push(segment.trim());
@@ -196,6 +207,7 @@ function scan(text: string, syntax: Syntax): string[] {
     };
     const addCode = (s: string) => {
       code += s;
+      tail = (tail + s).slice(-32);
       if (s.trim()) sawCode = true;
     };
     let i = 0;
@@ -222,6 +234,13 @@ function scan(text: string, syntax: Syntax): string[] {
         if (syntax.nixEscapes && delimiter === "''" && line.startsWith("''\\", i)) {
           addCode(line.slice(i, i + 4));
           i += 4;
+          continue;
+        }
+        if (syntax.regex && delimiter === "`" && line.startsWith("${", i)) {
+          templates.push(0);
+          inString = undefined;
+          addCode("${");
+          i += 2;
           continue;
         }
         if (syntax.escapes && !syntax.noEscapeIn?.includes(delimiter) && line[i] === "\\") {
@@ -251,8 +270,9 @@ function scan(text: string, syntax: Syntax): string[] {
         closeSegment();
         break;
       }
-      if (syntax.regex && line[i] === "/" && (!sawCode || REGEX_AFTER.test(code.slice(-24).trimEnd()))) {
+      if (syntax.regex && regexFailures < 32 && line[i] === "/" && (!sawCode || REGEX_AFTER.test(tail.trimEnd()))) {
         const end = regexEnd(line, i);
+        if (end === undefined) regexFailures += 1;
         if (end !== undefined) {
           addCode(line.slice(i, end));
           i = end;
@@ -267,11 +287,18 @@ function scan(text: string, syntax: Syntax): string[] {
         continue;
       }
       const delimiter = syntax.strings.find((d) => line.startsWith(d, i));
-      if (delimiter && (!syntax.yaml || /(^|[:\-[,{?])$/.test(code.slice(-24).trimEnd()) || !sawCode)) {
+      if (delimiter && (!syntax.yaml || /(^|[:\-[,{?])$/.test(tail.trimEnd()) || !sawCode)) {
         inString = delimiter;
         addCode(delimiter);
         i += delimiter.length;
         continue;
+      }
+      if (templates.length > 0 && line[i] === "{") templates[templates.length - 1] += 1;
+      if (templates.length > 0 && line[i] === "}") {
+        if (templates[templates.length - 1] === 0) {
+          templates.pop();
+          inString = "`";
+        } else templates[templates.length - 1] -= 1;
       }
       addCode(line[i]);
       i += 1;
@@ -279,7 +306,7 @@ function scan(text: string, syntax: Syntax): string[] {
     if (inBlock) closeSegment();
     if (inString !== undefined && !syntax.multiline.includes(inString)) inString = undefined;
     if (syntax.heredoc && !inBlock && inString === undefined) heredoc = heredocStart(code, syntax.heredoc);
-    if (syntax.yaml && /(^|:|-)\s*[|>][-+0-9]*$/.test(code.trimEnd())) yamlIndent = (line.match(/^(\s*(?:-\s+)*)/)?.[0] ?? "").length;
+    if (syntax.yaml && /(^|:|-)\s*(?:[&!]\S*\s+)*[|>][-+0-9]*$/.test(code.trimEnd())) yamlIndent = blockParentIndent(line);
     for (const s of segments) if (!isDirective(s, code, syntax)) found.push(s);
   });
   return found;
