@@ -9,19 +9,26 @@ import { join } from "node:path";
 
 const FILE = process.env.PI_REPLY_STYLE_FILE || join(homedir(), ".pi", "agent", "reply-style.md");
 
+export function replyStyleFor(text: string, style: string): string | null {
+  const reminder = style.trim();
+  if (!text.trim() || text.startsWith("/") || text.startsWith("!")) return null;
+  if (!reminder || text.includes(reminder.split("\n")[0])) return null;
+  return reminder;
+}
+
 export default function (pi: any) {
   if (process.env.PI_REPLY_STYLE === "0") return;
   pi.on("input", async (event: any, ctx: any) => {
     const text: string = event.text ?? "";
     if (event.source !== "interactive" || !ctx.hasUI) return { action: "continue" };
-    if (!text.trim() || text.startsWith("/") || text.startsWith("!")) return { action: "continue" };
     let style = "";
     try {
-      style = readFileSync(FILE, "utf8").trim();
+      style = readFileSync(FILE, "utf8");
     } catch {
       return { action: "continue" };
     }
-    if (!style || text.includes(style.split("\n")[0])) return { action: "continue" };
-    return { action: "transform", text: `${text}\n\n${style}`, images: event.images };
+    const reminder = replyStyleFor(text, style);
+    if (reminder === null) return { action: "continue" };
+    return { action: "transform", text: `${text}\n\n${reminder}`, images: event.images };
   });
 }
