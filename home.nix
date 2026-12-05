@@ -471,7 +471,7 @@ in
 
     # Runs from ~/.zshenv, i.e. for EVERY zsh -- including non-interactive ones
     # (`zsh -lc ...`, Claude Code's Bash tool, editor/agent subprocesses). The
-    # equivalent PATH fix in initExtra below is interactive-only, so it never
+    # equivalent PATH fix in initContent below is interactive-only, so it never
     # reaches those; `zsh -lc 'which gh'` came back empty.
     #
     # useUserPackages = true puts home.packages in the nix-darwin per-user
@@ -489,7 +489,7 @@ in
       fi
     '';
 
-    initExtra = ''
+    initContent = ''
       # Add Nix profile to PATH (needed on Linux)
       if [ -d ~/.nix-profile/bin ]; then
         export PATH="$HOME/.nix-profile/bin:$PATH"
@@ -683,7 +683,7 @@ in
       }
 
       # useUserPackages = true puts home.packages in the nix-darwin per-user
-      # profile; see the zsh initExtra comment in home.nix for why this can be
+      # profile; see the zsh initContent comment in home.nix for why this can be
       # missing from an inherited PATH.
       let darwin_user_bin = $"/etc/profiles/per-user/($env.USER)/bin"
       if ($darwin_user_bin | path exists) and ($darwin_user_bin not-in $env.PATH) {
