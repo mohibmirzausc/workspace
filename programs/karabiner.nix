@@ -1,5 +1,25 @@
 { config, pkgs, lib, ... }:
 
+let
+  builtInKeyboardWithoutSwap = productId: {
+    identifiers = {
+      is_keyboard = true;
+      product_id = productId;
+      vendor_id = 1452;
+    };
+    manipulate_caps_lock_led = false;
+    simple_modifications = [
+      {
+        from = { key_code = "left_command"; };
+        to = [{ key_code = "left_command"; }];
+      }
+      {
+        from = { key_code = "left_control"; };
+        to = [{ key_code = "left_control"; }];
+      }
+    ];
+  };
+in
 {
   # Karabiner-Elements configuration
   # Complex modification rules are stored in ~/.config/karabiner/assets/complex_modifications/
@@ -305,15 +325,8 @@
                 }
               ];
             }
-            # Apple Internal Keyboard: no modifications
-            {
-              identifiers = {
-                is_keyboard = true;
-                product_id = 641;
-                vendor_id = 1452;
-              };
-              manipulate_caps_lock_led = false;
-            }
+            (builtInKeyboardWithoutSwap 641)
+            (builtInKeyboardWithoutSwap 834)
             # Mouse device with wheel flip
             {
               identifiers = {
