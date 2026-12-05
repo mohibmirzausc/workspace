@@ -25,8 +25,7 @@ in
   # Complex modification rules are stored in ~/.config/karabiner/assets/complex_modifications/
 
   # Swap left Control and Command for external keyboards only
-  home.file.".config/karabiner/karabiner.json" = lib.mkIf pkgs.stdenv.isDarwin {
-    force = true;  # Overwrite existing manual configuration
+  home.file.".local/share/karabiner/seed.json" = lib.mkIf pkgs.stdenv.isDarwin {
     text = builtins.toJSON {
       profiles = [
         {
@@ -413,8 +412,35 @@ in
   # startup. Only the user-level agent is touched; the root Core-Service and the
   # DriverKit extension are left alone, so this does not disturb the virtual HID
   # device or require any privilege.
-  home.activation.reloadKarabiner = lib.mkIf pkgs.stdenv.isDarwin
+  home.activation.installKarabinerConfig = lib.mkIf pkgs.stdenv.isDarwin
     (lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+      KB_DIR="$HOME/.config/karabiner"
+      KB_FILE="$KB_DIR/karabiner.json"
+      KB_SEED="$HOME/.local/share/karabiner/seed.json"
+      KB_STAMP="$KB_DIR/.seed-hash"
+
+      $DRY_RUN_CMD mkdir -p "$KB_DIR"
+
+      if [ -L "$KB_FILE" ]; then
+        $DRY_RUN_CMD rm "$KB_FILE"
+      fi
+
+      SEED_HASH="$(${pkgs.coreutils}/bin/sha256sum "$KB_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      PREV_HASH=""
+      if [ -f "$KB_STAMP" ]; then
+        PREV_HASH="$(${pkgs.coreutils}/bin/cat "$KB_STAMP")"
+      fi
+
+      if [ ! -f "$KB_FILE" ] || [ "$SEED_HASH" != "$PREV_HASH" ]; then
+        $DRY_RUN_CMD ${pkgs.coreutils}/bin/install -m 600 "$KB_SEED" "$KB_FILE"
+        if [ -z "$DRY_RUN_CMD" ]; then
+          printf '%s\n' "$SEED_HASH" > "$KB_STAMP"
+        fi
+      fi
+    '');
+
+  home.activation.reloadKarabiner = lib.mkIf pkgs.stdenv.isDarwin
+    (lib.hm.dag.entryAfter [ "installKarabinerConfig" ] ''
       KB_AGENT="gui/$(id -u)/org.pqrs.service.agent.Karabiner-Console-User-Server"
 
       # Only if Karabiner is actually installed and the agent is loaded --
