@@ -9,6 +9,7 @@ This directory contains my Claude Code configuration, managed via Nix home-manag
 - **beep-state** - Beep notification preference (ENABLED/DISABLED)
 - **hooks/** - Hook scripts that run during Claude Code execution
   - **tool-after.sh** - Beeps when Claude stops or asks a question, outside cmux only (cmux plays its own notification sound)
+  - **reply-style.ts** - UserPromptSubmit hook, run live from `~/src/workspace` with `node`: adds the text of `~/.claude/reply-style.md` to each typed prompt as `additionalContext`. The skip rules (empty prompt, `/` and `!` lines, prompt already contains the file's first line) are `replyStyleFor` in `../pi/extensions/reply-style.ts`, the same function Pi uses. The hook also skips non-interactive runs (`CLAUDE_CODE_SESSION_ATTENDED=0` or `CLAUDE_CODE_ENTRYPOINT=sdk-cli`, so moab and `claude -p` are unchanged). Off with `CLAUDE_REPLY_STYLE=0`; `CLAUDE_REPLY_STYLE_FILE` points it at another file. Fails open. `~/.claude/reply-style.md`, `~/.pi/agent/reply-style.md` and Pi's `reply-style.ts` are out-of-store links to this checkout, so an edit to `programs/agents/reply-style.md` reaches both harnesses on the next prompt with no `homeswitch`.
 
 Only Claude-specific config lives here. Skills and commands are shared with
 Pi and live in `programs/agents/` — see `programs/agents/README.md`. They are
