@@ -268,7 +268,7 @@ in
     # there). Off for one session with PI_REPLY_STYLE=0.
     ".pi/agent/extensions/reply-style.ts".source = ./programs/pi/extensions/reply-style.ts;
     ".pi/agent/reply-style.md".source = ./programs/agents/reply-style.md;
-    ".pi/agent/extensions/no-comments.ts".source = ./programs/pi/extensions/no-comments.ts;
+    ".pi/agent/extensions/no-comments.ts".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/pi/extensions/no-comments.ts";
 
     # Custom pi-subagents agents (user scope: ~/.pi/agent/agents/*.md), next to the
     # builtins. recursive keeps the directory real, so pi-subagents can still write
