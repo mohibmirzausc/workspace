@@ -9,10 +9,10 @@ import { join } from "node:path";
 
 const FILE = process.env.PI_REPLY_STYLE_FILE || join(homedir(), ".pi", "agent", "reply-style.md");
 
-export function replyStyleFor(text: string, style: string): string | null {
-  const reminder = style.trim();
+export function replyStyleFor(text: string, loadStyle: () => string): string | null {
   if (!text.trim() || text.startsWith("/") || text.startsWith("!")) return null;
-  if (!reminder || text.includes(reminder.split("\n")[0])) return null;
+  const reminder = loadStyle().trim();
+  if (!reminder || text.includes(reminder.split("\n")[0].replace(/\r$/, ""))) return null;
   return reminder;
 }
 
@@ -21,13 +21,12 @@ export default function (pi: any) {
   pi.on("input", async (event: any, ctx: any) => {
     const text: string = event.text ?? "";
     if (event.source !== "interactive" || !ctx.hasUI) return { action: "continue" };
-    let style = "";
+    let reminder: string | null;
     try {
-      style = readFileSync(FILE, "utf8");
+      reminder = replyStyleFor(text, () => readFileSync(FILE, "utf8"));
     } catch {
       return { action: "continue" };
     }
-    const reminder = replyStyleFor(text, style);
     if (reminder === null) return { action: "continue" };
     return { action: "transform", text: `${text}\n\n${reminder}`, images: event.images };
   });

@@ -69,3 +69,22 @@ test("bad input, a missing prompt, a missing style file and empty stdin fail ope
   const run = runEntry(input("hello"), { CLAUDE_REPLY_STYLE_FILE: join(dir, "missing.md") });
   assert.deepEqual([run.status, run.stdout], [0, ""]);
 });
+
+test("the entry returns at once for /help when the style file is a FIFO", () => {
+  const fifo = join(dir, "style.fifo");
+  assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+  const base: Record<string, string | undefined> = { ...process.env, CLAUDE_REPLY_STYLE_FILE: fifo };
+  for (const name of ["CLAUDE_REPLY_STYLE", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT"]) delete base[name];
+  const run = spawnSync(
+    "perl",
+    ["-e", "alarm 2; exec @ARGV", "node", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", entry],
+    { input: input("/help"), encoding: "utf8", env: base },
+  );
+  assert.deepEqual([run.status, run.stdout], [0, ""]);
+});
+
+test("a CRLF style file and an LF prompt that already has the tag get nothing", () => {
+  const crlfFile = join(dir, "crlf.md");
+  writeFileSync(crlfFile, STYLE.replaceAll("\n", "\r\n"));
+  assert.equal(claudeReplyStyle(input("x\n<reply-style>\ny"), { CLAUDE_REPLY_STYLE_FILE: crlfFile }), null);
+});

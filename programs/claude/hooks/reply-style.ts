@@ -9,7 +9,7 @@ export function claudeReplyStyle(stdin: string, env: NodeJS.ProcessEnv): string 
   const prompt = JSON.parse(stdin).prompt;
   if (typeof prompt !== "string") return null;
   const file = env.CLAUDE_REPLY_STYLE_FILE || join(homedir(), ".claude", "reply-style.md");
-  const reminder = replyStyleFor(prompt, readFileSync(file, "utf8"));
+  const reminder = replyStyleFor(prompt, () => readFileSync(file, "utf8"));
   if (reminder === null) return null;
   return JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: reminder } });
 }
