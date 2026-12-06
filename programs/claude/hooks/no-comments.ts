@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { decide, resolveLikePi } from "../../pi/extensions/no-comments.ts";
+import { isAbsolute, resolve } from "node:path";
+import { MAX_BYTES, decide, readExisting } from "../../pi/extensions/no-comments.ts";
 
 type ClaudeEdit = { old_string: string; new_string: string; replace_all?: boolean };
 
@@ -8,15 +9,24 @@ const isEdit = (e: any): e is ClaudeEdit =>
   typeof e?.new_string === "string" &&
   (e.replace_all === undefined || typeof e.replace_all === "boolean");
 
+const resolveLiteral = (path: string, cwd: string) => (isAbsolute(path) ? resolve(path) : resolve(cwd, path));
+
 function replaceOne(text: string, edit: ClaudeEdit): string | undefined {
-  if (edit.old_string === "" || !text.includes(edit.old_string)) return undefined;
-  if (edit.replace_all === true) return text.split(edit.old_string).join(edit.new_string);
-  const at = text.indexOf(edit.old_string);
-  return text.slice(0, at) + edit.new_string + text.slice(at + edit.old_string.length);
+  if (edit.old_string === "") return undefined;
+  const first = text.indexOf(edit.old_string);
+  if (first === -1) return undefined;
+  if (edit.replace_all !== true) return text.slice(0, first) + edit.new_string + text.slice(first + edit.old_string.length);
+  let count = 0;
+  for (let at = first; at !== -1; at = text.indexOf(edit.old_string, at + edit.old_string.length)) count += 1;
+  const projected = text.length + count * (edit.new_string.length - edit.old_string.length);
+  if (projected > MAX_BYTES) return undefined;
+  return text.split(edit.old_string).join(edit.new_string);
 }
 
 function resultOfEdits(path: string, cwd: string, edits: ClaudeEdit[]): string | undefined {
-  let text = readFileSync(resolveLikePi(path, cwd), "utf8");
+  const existing = readExisting(resolveLiteral(path, cwd));
+  if (existing === undefined) return undefined;
+  let text = existing.replace(/\r\n/g, "\n");
   for (const edit of edits) {
     const next = replaceOne(text, edit);
     if (next === undefined) return undefined;
@@ -49,7 +59,7 @@ export function claudeNoComments(stdin: string, env: NodeJS.ProcessEnv): string 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
   const call = piCallFor(payload.tool_name, payload.tool_input ?? {}, cwd);
   if (!call) return null;
-  const verdict = decide(call.tool, call.input, cwd);
+  const verdict = decide(call.tool, call.input, cwd, resolveLiteral);
   if (!verdict) return null;
   return JSON.stringify({
     hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: verdict.reason },

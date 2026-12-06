@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { decide } from "../../pi/extensions/no-comments.ts";
-import { claudeNoComments } from "./no-comments.ts";
+import { claudeNoComments, piCallFor } from "./no-comments.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "claude-no-comments-"));
 const entry = join(import.meta.dirname, "no-comments.ts");
@@ -195,4 +195,94 @@ test("a relative file_path is resolved against payload.cwd, not the process cwd"
   assert.match(denial(all.stdout).permissionDecisionReason, /adds 2 comment lines/);
   const multi = run(stdin("MultiEdit", { file_path: "rel.ts", edits: [{ old_string: "f(1);", new_string: "f(1); // call" }] }));
   assert.equal(denial(multi.stdout).permissionDecision, "deny");
+});
+
+test("a file name that differs from another only by a no-break space is judged as itself", () => {
+  const plain = fixture("a b.ts", "g(1);\n");
+  const nbsp = fixture("a\u00a0b.ts", "f(1);\nf(1);\n");
+  const all = claudeNoComments(call("Edit", { file_path: nbsp, old_string: "f(1);", new_string: "f(1); // call", replace_all: true }), {});
+  assert.match(denial(all!).permissionDecisionReason, /adds 2 comment lines/);
+  assert.equal(claudeNoComments(call("Edit", { file_path: plain, old_string: "f(1);", new_string: "f(1); // call", replace_all: true }), {}), null);
+  const single = claudeNoComments(call("Edit", { file_path: nbsp, old_string: "f(1);\nf(1);", new_string: "f(1);\nf(1); // call" }), {});
+  assert.equal(denial(single!).permissionDecision, "deny");
+  const multi = claudeNoComments(call("MultiEdit", { file_path: nbsp, edits: [{ old_string: "f(1);", new_string: "f(1); // call" }] }), {});
+  assert.equal(denial(multi!).permissionDecision, "deny");
+  assert.equal(claudeNoComments(call("Edit", { file_path: plain, old_string: "f(1);", new_string: "f(1); // call" }), {}), null);
+});
+
+test("a file name starting with @ is read literally", () => {
+  const at = fixture("@at.ts", "f(1);\n");
+  fixture("at.ts", "g(1);\n");
+  const single = claudeNoComments(call("Edit", { file_path: at, old_string: "f(1);", new_string: "f(1); // call" }), {});
+  assert.equal(denial(single!).permissionDecision, "deny");
+  const relative = claudeNoComments(call("Edit", { file_path: "@at.ts", old_string: "f(1);", new_string: "f(1); // call" }), {});
+  assert.equal(denial(relative!).permissionDecision, "deny");
+});
+
+test("a file name starting with ~ is read literally", () => {
+  fixture("~tilde.ts", "f(1);\nf(1);\n");
+  const out = claudeNoComments(call("Edit", { file_path: "~tilde.ts", old_string: "f(1);", new_string: "f(1); // call", replace_all: true }), {});
+  assert.match(denial(out!).permissionDecisionReason, /adds 2 comment lines/);
+});
+
+const fifo = (name: string) => {
+  const path = join(dir, name);
+  assert.equal(spawnSync("mkfifo", [path]).status, 0);
+  return path;
+};
+
+test("a FIFO target returns at once for every edit tool", () => {
+  const file_path = fifo("pipe.ts");
+  const inputs: [string, Record<string, unknown>][] = [
+    ["Edit", { file_path, old_string: "a", new_string: "// b", replace_all: true }],
+    ["Edit", { file_path, old_string: "a", new_string: "// b" }],
+    ["MultiEdit", { file_path, edits: [{ old_string: "a", new_string: "// b" }] }],
+  ];
+  for (const [tool, input] of inputs) {
+    const started = Date.now();
+    const run = spawnSync("perl", ["-e", "alarm 2; exec @ARGV", "node", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", entry], { input: call(tool, input), encoding: "utf8" });
+    assert.deepEqual([tool, run.status, run.stdout], [tool, 0, ""]);
+    assert.ok(Date.now() - started < 1900, `${tool} took ${Date.now() - started} ms`);
+  }
+});
+
+test("an oversized file is not read or simulated", () => {
+  const file_path = fixture("huge.ts", `${"f(1);\n".repeat(400_000)}`);
+  for (const [tool, input] of [
+    ["Edit", { file_path, old_string: "f(1);", new_string: "f(1); // call", replace_all: true }],
+    ["MultiEdit", { file_path, edits: [{ old_string: "f(1);", new_string: "f(1); // call" }] }],
+  ] as [string, Record<string, unknown>][]) {
+    const started = Date.now();
+    assert.equal(piCallFor(tool, input, dir), undefined);
+    assert.equal(claudeNoComments(call(tool, input), {}), null);
+    assert.ok(Date.now() - started < 1000);
+  }
+});
+
+test("a replace_all whose result would pass the size limit is not built", () => {
+  const file_path = fixture("expand.ts", "a".repeat(1_900_000));
+  const started = Date.now();
+  assert.equal(piCallFor("Edit", { file_path, old_string: "a", new_string: `a${" // c".repeat(200)}`, replace_all: true }, dir), undefined);
+  assert.equal(piCallFor("MultiEdit", { file_path, edits: [{ old_string: "a", new_string: `a${" // c".repeat(200)}`, replace_all: true }] }, dir), undefined);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test("a replace_all that stays within the size limit is still judged", () => {
+  const file_path = fixture("near-limit.ts", "f(1);\n".repeat(10));
+  const out = claudeNoComments(call("Edit", { file_path, old_string: "f(1);", new_string: "f(1); // call", replace_all: true }), {});
+  assert.match(denial(out!).permissionDecisionReason, /adds 10 comment lines/);
+});
+
+test("replace_all matches a multi-line old_string against a CRLF file, as Claude Code does", () => {
+  const file_path = fixture("crlf.ts", "f(1);\r\ng(2);\r\nf(1);\r\ng(2);\r\n");
+  const edit = { old_string: "f(1);\ng(2);", new_string: "f(1); // call\ng(2);" };
+  const all = claudeNoComments(call("Edit", { file_path, ...edit, replace_all: true }), {});
+  assert.match(denial(all!).permissionDecisionReason, /adds 2 comment lines/);
+  const multi = claudeNoComments(call("MultiEdit", { file_path, edits: [{ ...edit, replace_all: true }] }), {});
+  assert.match(denial(multi!).permissionDecisionReason, /adds 2 comment lines/);
+});
+
+test("replace_all on a CRLF file with a clean multi-line replacement is allowed", () => {
+  const file_path = fixture("crlf-clean.ts", "f(1);\r\ng(2);\r\nf(1);\r\ng(2);\r\n");
+  assert.equal(claudeNoComments(call("Edit", { file_path, old_string: "f(1);\ng(2);", new_string: "f(1);\nh(3);", replace_all: true }), {}), null);
 });

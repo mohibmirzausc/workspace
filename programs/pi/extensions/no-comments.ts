@@ -387,9 +387,9 @@ export function resolveLikePi(rawPath: string, cwd: string): string {
   return isAbsolute(path) ? resolve(path) : resolve(cwd, path);
 }
 
-const MAX_BYTES = 2_000_000;
+export const MAX_BYTES = 2_000_000;
 
-function readExisting(path: string): string | undefined {
+export function readExisting(path: string): string | undefined {
   let stats;
   try {
     stats = statSync(path);
@@ -425,11 +425,16 @@ function editsOf(input: Record<string, any>): Edit[] | undefined {
   return (edits as Edit[]).map((e) => ({ oldText: toLF(e.oldText), newText: toLF(e.newText) }));
 }
 
-export function decide(toolName: string, input: Record<string, any>, cwd: string): { block: true; reason: string } | undefined {
+export function decide(
+  toolName: string,
+  input: Record<string, any>,
+  cwd: string,
+  resolvePath: (rawPath: string, cwd: string) => string = resolveLikePi,
+): { block: true; reason: string } | undefined {
   if (toolName !== "write" && toolName !== "edit") return undefined;
   const rawPath = String(input.path ?? "");
   if (!rawPath) return undefined;
-  const abs = resolveLikePi(rawPath, cwd);
+  const abs = resolvePath(rawPath, cwd);
   const existing = readExisting(abs);
   if (existing === undefined) return undefined;
   let before = toLF(existing.replace(/^\uFEFF/, ""));
