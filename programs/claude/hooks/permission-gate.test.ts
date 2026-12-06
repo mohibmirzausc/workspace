@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { permissionGate } from "./permission-gate.ts";
 
 const entry = join(import.meta.dirname, "permission-gate.ts");
@@ -93,6 +94,31 @@ test("a checkout whose module throws fails open", () => {
   assert.equal(run.status, 1);
   assert.equal(run.stdout, "");
   assert.match(run.stderr, /^permission-gate: skipped, command allowed \(boom\)\n$/);
+});
+
+test("a checkout that throws a multiline non-Error value fails open with a one-line warning", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-permission-gate-"));
+  mkdirSync(join(dir, "src/core/commands"), { recursive: true });
+  writeFileSync(join(dir, "src/core/commands/dangerous.ts"), 'throw "first line\\nsecond line\\n\\tthird line";\n');
+  const run = runEntry(bash("rm -rf /tmp/x"), { CLAUDE_PERMISSION_GATE_GUARDRAILS_DIR: dir });
+  assert.equal(run.status, 1);
+  assert.equal(run.stdout, "");
+  assert.equal(run.stderr, "permission-gate: skipped, command allowed (first line second line third line)\n");
+});
+
+test("imports outside the checkout resolve normally once the hook is registered", async () => {
+  await permissionGate(bash("ls"), {});
+  const dir = mkdtempSync(join(tmpdir(), "claude-permission-gate-"));
+  writeFileSync(join(dir, "dep.ts"), 'export const value = "from dep.ts";\n');
+  writeFileSync(join(dir, "extensionless-dep"), 'export const value = "from extensionless file";\n');
+  writeFileSync(join(dir, "explicit.ts"), 'export { value } from "./dep.ts";\n');
+  writeFileSync(join(dir, "bare.ts"), 'export { value } from "./dep";\n');
+  writeFileSync(join(dir, "exact.ts"), 'export { value } from "./extensionless-dep";\n');
+  writeFileSync(join(dir, "extensionless-dep.ts"), 'export const value = "from extensionless-dep.ts";\n');
+  const load = (name: string) => import(pathToFileURL(join(dir, name)).href);
+  assert.equal((await load("explicit.ts")).value, "from dep.ts");
+  await assert.rejects(load("bare.ts"), { code: "ERR_MODULE_NOT_FOUND" });
+  assert.equal((await load("exact.ts")).value, "from extensionless file");
 });
 
 test("the verdict comes from the checkout it is pointed at", () => {
