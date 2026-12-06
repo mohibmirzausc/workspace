@@ -198,6 +198,10 @@ in
       source = ./programs/claude/hooks;
       force = true;
     };
+    ".claude/reply-style.md" = {
+      source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/agents/reply-style.md";
+      force = true;
+    };
     # Global instructions for every session, per harness: shared.md plus the
     # harness's own file (agentInstructions above). Pi only reads AGENTS.md, never
     # writes it, so a read-only link is safe there too. This replaces the block
@@ -266,8 +270,8 @@ in
     # the rule sits next to the question and long sessions don't dilute it.
     # Single files, so ~/.pi/agent/extensions/ itself stays mutable (mem.ts lives
     # there). Off for one session with PI_REPLY_STYLE=0.
-    ".pi/agent/extensions/reply-style.ts".source = ./programs/pi/extensions/reply-style.ts;
-    ".pi/agent/reply-style.md".source = ./programs/agents/reply-style.md;
+    ".pi/agent/extensions/reply-style.ts".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/pi/extensions/reply-style.ts";
+    ".pi/agent/reply-style.md".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/agents/reply-style.md";
     ".pi/agent/extensions/no-comments.ts".source = ./programs/pi/extensions/no-comments.ts;
 
     # Custom pi-subagents agents (user scope: ~/.pi/agent/agents/*.md), next to the
