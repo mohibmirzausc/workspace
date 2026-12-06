@@ -9,6 +9,7 @@ This directory contains my Claude Code configuration, managed via Nix home-manag
 - **beep-state** - Beep notification preference (ENABLED/DISABLED)
 - **hooks/** - Hook scripts that run during Claude Code execution
   - **tool-after.sh** - Beeps when Claude stops or asks a question, outside cmux only (cmux plays its own notification sound)
+  - **permission-gate.ts** - PreToolUse hook for `Bash`, run live from `~/src/workspace` with `node`: asks before dangerous commands (`rm -rf`, `sudo`, `dd of=`, ...) using `checkDangerousCommand` and the default permission-gate config loaded from Pi's installed pi-guardrails checkout (`~/.pi/agent/git/github.com/mechanical-orchard/pi-guardrails`), so both harnesses share Pi's default dangerous-command rule list. Pi's config overrides and session grants are not shared. In `claude -p` an ask is a deny when approval is required and nobody can answer. Off with `CLAUDE_PERMISSION_GATE=0`; `CLAUDE_PERMISSION_GATE_GUARDRAILS_DIR` points it at another checkout. A hook failure is non-blocking (exit 1: Claude shows a hook-failed notice with the reason) and normal Claude permissions still apply.
 
 Only Claude-specific config lives here. Skills and commands are shared with
 Pi and live in `programs/agents/` — see `programs/agents/README.md`. They are
