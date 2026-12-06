@@ -12,6 +12,15 @@
             "command": "bash ~/.claude/hooks/tool-after.sh"
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/no-comments.ts\""
+          }
+        ]
       }
     ],
     "Stop": [

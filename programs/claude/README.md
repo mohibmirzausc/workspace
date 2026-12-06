@@ -9,6 +9,7 @@ This directory contains my Claude Code configuration, managed via Nix home-manag
 - **beep-state** - Beep notification preference (ENABLED/DISABLED)
 - **hooks/** - Hook scripts that run during Claude Code execution
   - **tool-after.sh** - Beeps when Claude stops or asks a question, outside cmux only (cmux plays its own notification sound)
+  - **no-comments.ts** - PreToolUse hook for `Edit|Write|MultiEdit`, run live from `~/src/workspace` with `node`: denies a call that adds code comments, with the reason text from `decide()` in `../pi/extensions/no-comments.ts`, the same function Pi's guard uses. `Write` and a plain `Edit` go to `decide()` as Pi's `write` and `edit`; `MultiEdit` (edits applied in order) and `Edit` with `replace_all` are applied to the file first and judged as a `write` of the real result. Off with `CLAUDE_NO_COMMENTS=0`. Fails open on bad input, an unreadable file or an `old_string` that is not in the file. Pi's `no-comments.ts` is an out-of-store link to this checkout, so an edit to the module reaches both harnesses with no `homeswitch`.
 
 Only Claude-specific config lives here. Skills and commands are shared with
 Pi and live in `programs/agents/` — see `programs/agents/README.md`. They are
