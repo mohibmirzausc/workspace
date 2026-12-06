@@ -70,15 +70,20 @@ async function loadMatcher(guardrailsDir: string): Promise<{ matcher: Matcher; r
   return { matcher, requireConfirmation: gate.requireConfirmation };
 }
 
-export async function permissionGate(stdin: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+function fixedGuardrailsDir(): string {
+  return join(homedir(), ".pi", "agent", "git", "github.com", "mechanical-orchard", "pi-guardrails");
+}
+
+export async function permissionGate(
+  stdin: string,
+  env: NodeJS.ProcessEnv,
+  guardrailsDir: string = fixedGuardrailsDir(),
+): Promise<string | null> {
   if (env.CLAUDE_PERMISSION_GATE === "0") return null;
   const input = JSON.parse(stdin);
   if (input?.tool_name !== "Bash") return null;
   const command = input.tool_input?.command;
   if (typeof command !== "string") return null;
-  const guardrailsDir =
-    env.CLAUDE_PERMISSION_GATE_GUARDRAILS_DIR ||
-    join(homedir(), ".pi", "agent", "git", "github.com", "mechanical-orchard", "pi-guardrails");
   const { matcher, requireConfirmation } = await loadMatcher(guardrailsDir);
   const match = matcher(command);
   if (!match || !requireConfirmation) return null;
@@ -91,9 +96,9 @@ export async function permissionGate(stdin: string, env: NodeJS.ProcessEnv): Pro
   });
 }
 
-if (import.meta.main) {
+export async function runHook(guardrailsDir?: string) {
   try {
-    const output = await permissionGate(readFileSync(0, "utf8"), process.env);
+    const output = await permissionGate(readFileSync(0, "utf8"), process.env, guardrailsDir);
     if (output !== null) process.stdout.write(`${output}\n`);
   } catch (error) {
     const message = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim();
@@ -101,3 +106,5 @@ if (import.meta.main) {
     process.exit(1);
   }
 }
+
+if (import.meta.main) await runHook();
