@@ -154,3 +154,45 @@ test("a missing file with replace_all fails open", () => {
   const run = runEntry(call("Edit", { file_path: join(dir, "missing.ts"), old_string: "a", new_string: "// b", replace_all: true }));
   assert.deepEqual([run.status, run.stdout], [0, ""]);
 });
+
+test("a Write whose content is not a string fails open", () => {
+  for (const content of [["// note"], 3, null, { a: 1 }]) {
+    const run = runEntry(call("Write", { file_path: join(dir, "bad-content.ts"), content }));
+    assert.deepEqual([run.status, run.stdout], [0, ""]);
+  }
+});
+
+test("a non-boolean replace_all on Edit fails open", () => {
+  const file_path = fixture("bad-flag.ts", "f(1);\nf(1);\n");
+  for (const replace_all of ["true", 1, null, ["x"]]) {
+    const run = runEntry(call("Edit", { file_path, old_string: "f(1);", new_string: "f(1); // call", replace_all }));
+    assert.deepEqual([run.status, run.stdout], [0, ""]);
+  }
+});
+
+test("a non-boolean replace_all inside a MultiEdit edit fails open", () => {
+  const file_path = fixture("bad-flag-multi.ts", "f(1);\nf(1);\n");
+  for (const replace_all of ["true", 1, null]) {
+    const run = runEntry(call("MultiEdit", { file_path, edits: [{ old_string: "f(1);", new_string: "f(1); // call", replace_all }] }));
+    assert.deepEqual([run.status, run.stdout], [0, ""]);
+  }
+});
+
+test("a boolean replace_all false on Edit still reaches Pi's judgement", () => {
+  const file_path = fixture("flag-false.ts", "f(1);\n");
+  const run = runEntry(call("Edit", { file_path, old_string: "f(1);", new_string: "f(1); // call", replace_all: false }));
+  assert.equal(denial(run.stdout).permissionDecision, "deny");
+});
+
+test("a relative file_path is resolved against payload.cwd, not the process cwd", () => {
+  const other = mkdtempSync(join(tmpdir(), "claude-no-comments-other-"));
+  fixture("rel.ts", "f(1);\nf(1);\n");
+  const stdin = (tool_name: string, tool_input: Record<string, unknown>) => JSON.stringify({ tool_name, tool_input, cwd: dir });
+  const base: Record<string, string | undefined> = { ...process.env };
+  delete base.CLAUDE_NO_COMMENTS;
+  const run = (input: string) => spawnSync("node", ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", entry], { input, encoding: "utf8", cwd: other, env: base });
+  const all = run(stdin("Edit", { file_path: "rel.ts", old_string: "f(1);", new_string: "f(1); // call", replace_all: true }));
+  assert.match(denial(all.stdout).permissionDecisionReason, /adds 2 comment lines/);
+  const multi = run(stdin("MultiEdit", { file_path: "rel.ts", edits: [{ old_string: "f(1);", new_string: "f(1); // call" }] }));
+  assert.equal(denial(multi.stdout).permissionDecision, "deny");
+});
