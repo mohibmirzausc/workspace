@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -6,10 +6,11 @@ const SUBAGENT_TYPES = ["scout", "worker", "reviewer", "delegate"];
 const MAX_AGENT_FILE_BYTES = 256 * 1024;
 
 const CLAUDE_CODE_NOTES = `## Claude Code notes
-You run inside Claude Code, not Pi. Tool names in the instructions above map to Claude Code tools: read is Read, bash is Bash, edit is Edit, write is Write. For grep, find and ls use the Grep or Glob tool if you have it, else rg, find and ls in Bash.
+You run inside Claude Code, not Pi. Tool names in the instructions above map to Claude Code tools: read is Read, bash is Bash, edit is Edit, write is Write. For grep, find and ls use the Grep or Glob tool if you have it. Only if Bash is available and Grep or Glob is missing, use rg, find and ls in Bash.
 contact_supervisor does not exist: put open questions in your final report.
 mem_log and mem_ask: use the \`mem log\` and \`mem ask\` CLI in Bash if available.
-watchdog_diff does not exist: if your task contains no diff, say so in your report and review what you can read. A reviewer has no Bash and never runs commands.
+watchdog_diff does not exist: if your task contains no diff, say so in your report and review what you can read.
+The reviewer type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect.
 Output files such as context.md are not collected: return the full result in your final message unless the task asks for a file.
 Ignore Pi extension and subagentOnlyExtensions setup. Write files only when the task gives you ownership of them.
 These Claude Code notes override any Pi-specific mechanics in the instructions above.`;
@@ -25,12 +26,24 @@ export function stripHeader(markdown: string): string {
 }
 
 function readRegularFile(file: string): string | null {
+  let descriptor: number | undefined;
   try {
-    const stats = statSync(file);
+    descriptor = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const stats = fstatSync(descriptor);
     if (!stats.isFile() || stats.size > MAX_AGENT_FILE_BYTES) return null;
-    return readFileSync(file, "utf8");
+    const buffer = Buffer.alloc(MAX_AGENT_FILE_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = readSync(descriptor, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length > MAX_AGENT_FILE_BYTES) return null;
+    return buffer.toString("utf8", 0, length);
   } catch {
     return null;
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
   }
 }
 

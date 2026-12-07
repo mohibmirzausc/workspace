@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripHeader, subagentStartOutput } from "./subagent-start.ts";
 
+const SPAWN_TIMEOUT_MS = 10000;
 const entry = join(import.meta.dirname, "subagent-start.ts");
 
 const BUILTIN_BODIES: Record<string, string> = {
@@ -36,7 +37,7 @@ function context(output: string | null): string {
 
 function runEntry(stdin: string, home: string) {
   const env = { ...process.env, CLAUDE_SUBAGENT_HOME: home };
-  return spawnSync("node", ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", entry], { input: stdin, encoding: "utf8", env });
+  return spawnSync("node", ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", entry], { input: stdin, encoding: "utf8", env, timeout: SPAWN_TIMEOUT_MS });
 }
 
 for (const [type, line] of Object.entries(BUILTIN_BODIES)) {
@@ -59,6 +60,8 @@ test("the Claude Code notes block follows the body", () => {
   assert.ok(text.includes("## Claude Code notes"));
   assert.ok(text.includes("contact_supervisor does not exist"));
   assert.ok(text.includes("watchdog_diff does not exist"));
+  assert.ok(text.includes("Only if Bash is available and Grep or Glob is missing, use rg, find and ls in Bash"));
+  assert.ok(text.includes("The reviewer type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect"));
   assert.ok(text.includes("return the full result in your final message unless the task asks for a file"));
   assert.ok(text.includes("Ignore Pi extension and subagentOnlyExtensions setup"));
   assert.ok(text.includes("Write files only when the task gives you ownership of them"));
@@ -82,6 +85,7 @@ test("an unknown agent type gets no output", () => {
 
 test("the entry prints the hook JSON for a listed type", () => {
   const run = runEntry(input("delegate"), fakeHome());
+  assert.equal(run.error, undefined);
   assert.equal(run.status, 0);
   assert.equal(run.stderr, "");
   assert.ok(JSON.parse(run.stdout).hookSpecificOutput.additionalContext.startsWith(BUILTIN_BODIES.delegate));
@@ -89,18 +93,21 @@ test("the entry prints the hook JSON for a listed type", () => {
 
 test("the entry prints nothing for an unlisted type", () => {
   const run = runEntry(input("general-purpose"), fakeHome());
+  assert.equal(run.error, undefined);
   assert.deepEqual([run.status, run.stdout, run.stderr], [0, "", ""]);
 });
 
 test("a missing body file prints nothing, exits 0 and says why on stderr", () => {
   const home = mkdtempSync(join(tmpdir(), "claude-subagent-start-empty-"));
   const run = runEntry(input("reviewer"), home);
+  assert.equal(run.error, undefined);
   assert.deepEqual([run.status, run.stdout], [0, ""]);
   assert.match(run.stderr, /no usable Pi agent file for reviewer/);
 });
 
 test("invalid JSON prints nothing and exits 0", () => {
   const run = runEntry("not json", fakeHome());
+  assert.equal(run.error, undefined);
   assert.deepEqual([run.status, run.stdout], [0, ""]);
   assert.notEqual(run.stderr, "");
 });
@@ -168,12 +175,14 @@ test("an unreadable user file falls back to the builtin", { skip: process.getuid
   assert.ok(context(subagentStartOutput(input("scout"), home)).startsWith(BUILTIN_BODIES.scout));
 });
 
-test("a FIFO in the user slot falls back to the builtin without hanging", { timeout: 10000 }, () => {
+test("a FIFO in the user slot falls back to the builtin without hanging", { timeout: SPAWN_TIMEOUT_MS }, () => {
   const home = withUserSlot((file) => {
-    const made = spawnSync("mkfifo", [file]);
+    const made = spawnSync("mkfifo", [file], { timeout: SPAWN_TIMEOUT_MS });
+    assert.equal(made.error, undefined);
     assert.equal(made.status, 0);
   });
   const run = runEntry(input("scout"), home);
+  assert.equal(run.error, undefined);
   assert.equal(run.status, 0);
   assert.ok(JSON.parse(run.stdout).hookSpecificOutput.additionalContext.startsWith(BUILTIN_BODIES.scout));
 });
