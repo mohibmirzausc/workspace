@@ -318,9 +318,18 @@ in
 
   system.activationScripts.extraActivation.text = let
     managedSettings = pkgs.callPackage ./programs/claude/managed-settings.nix { };
+    managedMarker = pkgs.writeText "managed-by-workspace" "Installed by the workspace nix-darwin activation. managed-settings.json next to this file is replaced on every switch while this file exists.\n";
   in ''
-    install -d -m 0755 -o root -g wheel "/Library/Application Support/ClaudeCode"
-    install -m 0644 -o root -g wheel ${managedSettings} "/Library/Application Support/ClaudeCode/managed-settings.json"
+    claudeManagedDir="/Library/Application Support/ClaudeCode"
+    claudeManagedFile="$claudeManagedDir/managed-settings.json"
+    claudeManagedMarker="$claudeManagedDir/.managed-by-workspace"
+    if { [ ! -e "$claudeManagedFile" ] && [ ! -h "$claudeManagedFile" ]; } || [ -e "$claudeManagedMarker" ]; then
+      install -d -m 0755 -o root -g wheel "$claudeManagedDir"
+      install -m 0644 -o root -g wheel ${managedSettings} "$claudeManagedFile"
+      install -m 0644 -o root -g wheel ${managedMarker} "$claudeManagedMarker"
+    else
+      echo "warning: $claudeManagedFile exists and was not installed by this configuration, so the probe PreToolUse hook was NOT installed. To fix: move that file aside and switch again (this configuration then owns the file), or add the PreToolUse entry from ${managedSettings} to it by hand." >&2
+    fi
   '';
 
   # Apply protected accessibility defaults (best-effort, may fail without Full Disk Access)
