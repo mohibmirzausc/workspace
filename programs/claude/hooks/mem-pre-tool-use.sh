@@ -80,7 +80,7 @@ if (is_exactly($hook->{permissionDecision}, "deny") && is_string($hook->{permiss
 }
 if ($rewrite eq "1" && is_exactly($hook->{permissionDecision}, "allow") && ref $hook->{updatedInput} eq "HASH") {
   my $command = $hook->{updatedInput}{command};
-  if (is_string($command) && $command =~ m{\A\x27[^\x27]*/nono\x27 run }) {
+  if (is_string($command) && $command =~ m{\A\x27/(?:[^\x27]*/)?nono\x27 run }) {
     print $codec->encode({hookSpecificOutput => {hookEventName => "PreToolUse", permissionDecision => "allow", updatedInput => {command => $command}}});
     exit 0;
   }
@@ -172,10 +172,9 @@ fail() {
   exit 0
 }
 
-mentions_probe() {
-  case "$1" in
-    *probe-reviewer*) guarded=1 ;;
-  esac
+block_unreadable() {
+  echo "mem-pre-tool-use: the hook input could not be read, so this tool call is blocked" >&2
+  exit 2
 }
 
 supervise() {
@@ -213,7 +212,6 @@ read_without_perl() {
 
 classify_input() {
   flags=""
-  classify_unknown=1
   if [ -x "$jq_bin" ]; then
     if supervise "$input" "$input_jq_window" "$jq_bin" -s -r '
       if length == 1 and (.[0] | type) == "object" then
@@ -227,11 +225,8 @@ classify_input() {
     [01][01][01]) ;;
     *)
       flags=""
-      if [ -x "$perl_bin" ] && supervise "$input" "$parse_window" "${perl_cmd[@]}" -e "$json_check" classify; then
-        case "$sup_outcome" in
-          "exit 0") flags=$sup_output ;;
-          "exit 1") classify_unknown=0 ;;
-        esac
+      if [ -x "$perl_bin" ] && supervise "$input" "$parse_window" "${perl_cmd[@]}" -e "$json_check" classify && [ "$sup_outcome" = "exit 0" ]; then
+        flags=$sup_output
       fi
       ;;
   esac
@@ -262,10 +257,7 @@ else
   read_without_perl
 fi
 
-if [ "$read_state" = failed ]; then
-  mentions_probe "$input"
-  fail "the hook input could not be read completely" warn
-fi
+[ "$read_state" = failed ] && block_unreadable
 
 classify_input
 case "$flags" in
@@ -274,12 +266,7 @@ case "$flags" in
     [ "${flags:1:1}" = 1 ] && is_handback=1
     [ "${flags:2:1}" = 1 ] && is_bash=1
     ;;
-  *)
-    mentions_probe "$input"
-    [ "$read_state" = deadline ] && fail "the hook input was not complete within the ${total_budget}s hook budget" warn
-    [ "$classify_unknown" -eq 1 ] && fail "the hook input could not be classified and could not be checked" warn
-    fail "the hook input is not exactly one JSON object and could not be checked" warn
-    ;;
+  *) block_unreadable ;;
 esac
 
 [ "$is_handback" -eq 1 ] && exit 0
@@ -345,7 +332,7 @@ if [ -x "$jq_bin" ]; then
             {hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: $h.permissionDecisionReason}}
           elif $rewrite == 1 and $h.permissionDecision == "allow" and ($h.updatedInput | type) == "object"
                and ($h.updatedInput.command | type) == "string"
-               and ($h.updatedInput.command | test("\\A\u0027[^\u0027]*/nono\u0027 run ")) then
+               and ($h.updatedInput.command | test("\\A\u0027/([^\u0027]*/)?nono\u0027 run ")) then
             {hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: {command: $h.updatedInput.command}}}
           else empty end
         else empty end

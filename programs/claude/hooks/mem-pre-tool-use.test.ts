@@ -19,6 +19,7 @@ const escapedKeyProbeInput = '{"hook_event_name":"PreToolUse","tool_name":"Bash"
 const escapedValueProbeInput = '{"hook_event_name":"PreToolUse","tool_name":"Bash","agent_id":"a1","agent_type":"probe\\u002dreviewer","tool_input":{"command":"pwd"}}';
 const escapedKeyAndValueProbeInput = '{"hook_event_name":"PreToolUse","tool_name":"Bash","agent\\u005ftype":"probe\\u002dreviewer","tool_input":{"command":"pwd"}}';
 const mainSessionAgentLaunchInput = '{"session_id":"a767624d","cwd":"/private/tmp/cp-pf4.jDHS/proj","prompt_id":"be4b2821","permission_mode":"default","effort":{"level":"medium"},"hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"description":"Run probe command and report output","prompt":"Run this as one Bash tool call and report its output verbatim: pwd; echo one > f1; cat f1","subagent_type":"probe-reviewer","run_in_background":false},"tool_use_id":"toolu_01"}';
+const unreadableMessage = /mem-pre-tool-use: the hook input could not be read, so this tool call is blocked/;
 const invalidJsonProbeInput = '{"agent_type":"probe-reviewer","tool_name":"Bash", broken';
 
 const nono = "'/opt/homebrew/bin/nono' run --allow x -- sh -c 'pwd'";
@@ -311,17 +312,12 @@ test("a probe Bash rewrite that matches the nono prefix only on its second line 
   assert.deepEqual([result.status, result.stdout], [2, ""]);
 });
 
-test("a probe call whose input holds two JSON objects is a probe and an allow is refused", () => {
-  const result = run(`${probeInput}\n${probeInput}`, printing(nonoAllowJson));
-  assert.deepEqual([result.status, result.stdout], [2, ""]);
-});
-
-test("a probe call with two input objects and mem missing exits 2", () => {
-  assert.equal(run(`${probeInput}${probeInput}`, null).status, 2);
-});
-
-test("a normal call whose input holds two JSON objects exits 0 with mem missing", () => {
-  assert.deepEqual([run(`${normalInput}\n${normalInput}`, null).status], [0]);
+test("input holding two JSON objects is blocked for a probe and a normal call", () => {
+  for (const input of [`${probeInput}\n${probeInput}`, `${probeInput}${probeInput}`, `${normalInput}\n${normalInput}`]) {
+    const result = run(input, printing(nonoAllowJson));
+    assert.deepEqual([result.status, result.stdout], [2, ""]);
+    assert.match(result.stderr, unreadableMessage);
+  }
 });
 
 test("a probe call whose tool_name is \"Bash \" does not get a rewrite", () => {
@@ -350,12 +346,15 @@ test("a probe call with an escaped agent_type key and mem missing exits 2", () =
   assert.equal(run(escapedKeyProbeInput, null).status, 2);
 });
 
-test("invalid JSON containing the probe pattern with mem missing exits 2", () => {
-  assert.equal(run(invalidJsonProbeInput, null).status, 2);
-});
-
-test("invalid JSON without the probe pattern with mem missing exits 0", () => {
-  assert.equal(run("{broken", null).status, 0);
+test("invalid JSON is blocked with or without the probe pattern, and mem is not started", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const ran = join(dir, "ran");
+  for (const input of [invalidJsonProbeInput, "{broken", ""]) {
+    const result = run(input, `touch '${ran}'; exit 0`, { dir });
+    assert.deepEqual([result.status, result.stdout], [2, ""]);
+    assert.match(result.stderr, unreadableMessage);
+  }
+  assert.equal(existsSync(ran), false);
 });
 
 test("a probe SubagentHandback is not sent to mem and exits 0 silently", () => {
@@ -506,21 +505,15 @@ for (const [label, edit] of parserFallbacks) {
     assert.equal(run(numericHandback, "exit 0", { edit }).status, 2);
   });
 
-  test(`${label} invalid JSON with the probe text exits 2, and without it exits 0 with a warning and mem is not started`, () => {
-    assert.equal(run(invalidJsonProbeInput, null, { edit }).status, 2);
+  test(`${label} invalid JSON and two JSON objects are blocked and mem is not started`, () => {
     const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
     const ran = join(dir, "ran");
-    const result = run("{broken", `touch '${ran}'; exit 0`, { dir, edit });
-    assert.equal(result.status, 0);
-    assert.match(systemMessageOf(result.stdout), /could not be checked/);
+    for (const input of [invalidJsonProbeInput, "{broken", `${probeInput}${probeInput}`, `${normalInput}\n${normalInput}`]) {
+      const result = run(input, `touch '${ran}'; ${printing(nonoAllowJson)}`, { dir, edit });
+      assert.deepEqual([result.status, result.stdout], [2, ""]);
+      assert.match(result.stderr, unreadableMessage);
+    }
     assert.equal(existsSync(ran), false);
-  });
-
-  test(`${label} two JSON objects with the probe text exit 2 and without it exit 0 with a warning`, () => {
-    assert.equal(run(`${probeInput}${probeInput}`, printing(nonoAllowJson), { edit }).status, 2);
-    const result = run(`${normalInput}\n${normalInput}`, printing(denyJson), { edit });
-    assert.equal(result.status, 0);
-    assert.match(systemMessageOf(result.stdout), /could not be checked/);
   });
 
   test(`${label} an unquoted 30-digit permissionDecisionReason is not a string, so it is warned and not forwarded as a deny`, () => {
@@ -542,14 +535,14 @@ for (const [label, edit] of parserFallbacks) {
   });
 }
 
-test("with neither jq nor perl a probe-text call exits 2, any other call exits 0 with a warning, and nothing reaches mem", () => {
+test("with neither jq nor perl every call exits 2 and nothing reaches mem", () => {
   const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
   const ran = join(dir, "ran");
-  assert.equal(run(probeInput, `touch '${ran}'; exit 0`, { dir, edit: withoutJqOrPerl }).status, 2);
-  assert.equal(run(escapedKeyProbeInput, null, { edit: withoutJqOrPerl }).status, 2);
-  const normal = run(normalInput, `touch '${ran}'; exit 0`, { dir, edit: withoutJqOrPerl });
-  assert.equal(normal.status, 0);
-  assert.match(systemMessageOf(normal.stdout), /could not be checked/);
+  for (const input of [probeInput, escapedKeyProbeInput, normalInput]) {
+    const result = run(input, `touch '${ran}'; exit 0`, { dir, edit: withoutJqOrPerl });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, unreadableMessage);
+  }
   assert.equal(existsSync(ran), false);
 });
 
@@ -681,18 +674,17 @@ function runWithOpenStdin(chunks: { delay: number; data: string }[], endAfter: n
   });
 }
 
-test("a normal and a probe call whose stdin never closes are bounded by the one 20 s budget", async () => {
+test("a normal and a probe call whose stdin never closes with a partial object are blocked within the one 20 s budget", async () => {
   const [normal, probe] = await Promise.all([
     runWithOpenStdin([{ delay: 0, data: '{"hook_event_name":"PreToolUse","tool_name":"Read",' }], null, "exit 0"),
     runWithOpenStdin([{ delay: 0, data: '{"hook_event_name":"PreToolUse","tool_name":"Bash","agent_type":"probe-reviewer",' }], null, "exit 0"),
   ]);
-  assert.equal(normal.status, 0);
-  assert.match(systemMessageOf(normal.stdout), /not complete within the 20s hook budget/);
+  assert.deepEqual([normal.status, normal.stdout], [2, ""]);
+  assert.match(normal.stderr, unreadableMessage);
   assert.ok(normal.elapsed < 25000, `took ${normal.elapsed} ms`);
   assert.ok(normal.elapsed >= 15000, `took ${normal.elapsed} ms`);
-  assert.equal(probe.status, 2);
-  assert.equal(probe.stdout, "");
-  assert.match(probe.stderr, /not complete within the 20s hook budget/);
+  assert.deepEqual([probe.status, probe.stdout], [2, ""]);
+  assert.match(probe.stderr, unreadableMessage);
   assert.ok(probe.elapsed < 25000, `took ${probe.elapsed} ms`);
 });
 
@@ -831,7 +823,7 @@ test("a sleeping input jq and an open stdin: the escaped-value probe exits 2 and
   assert.equal(existsSync(ran), false);
 });
 
-test("when the input jq and JSON::PP both time out the verdict is unknown: probe text exits 2, other input exits 0 with a warning and mem never runs, within the 8 s budget plus 2 s tolerance", () => {
+test("when the input jq and JSON::PP both time out the verdict is unknown: every call exits 2 and mem never runs, within the 8 s budget plus 2 s tolerance", () => {
   const { dir, edit: jqEdit } = fakeJq(sleepingInputJq);
   const edit = (text: string) => jqEdit(text).replace("my ($mode, $rewrite) = @ARGV;", "sleep 60;");
   const ran = join(dir, "ran");
@@ -839,16 +831,46 @@ test("when the input jq and JSON::PP both time out the verdict is unknown: probe
   assert.equal(probe.value.status, 2);
   assert.ok(probe.elapsed < budgetWithTolerance, `took ${probe.elapsed} ms`);
   const escaped = timed(() => run(escapedValueProbeInput, `touch '${ran}'; exit 0`, { dir, edit, timeout: 40000 }));
-  assert.equal(escaped.value.status, 0);
-  assert.match(systemMessageOf(escaped.value.stdout), /could not be classified/);
+  assert.equal(escaped.value.status, 2);
+  assert.match(escaped.value.stderr, unreadableMessage);
   assert.ok(escaped.elapsed < budgetWithTolerance, `took ${escaped.elapsed} ms`);
   assert.equal(existsSync(ran), false);
 });
 
-test("malformed input is reported as malformed, not unknown", () => {
+test("input that arrives after the jq cutoff and that JSON::PP rejects is blocked for a probe and a normal call", async () => {
+  const edit = (text: string) => text.replace("total_budget=20", "total_budget=8");
+  const unpairedLowSurrogate = (fields: Record<string, unknown>) => JSON.stringify(fields).replace(/\}$/, ',"note":"\\udc00"}');
+  const lateProbe = unpairedLowSurrogate({ hook_event_name: "PreToolUse", tool_name: "Bash", agent_type: "probe-reviewer", tool_input: { command: "pwd" } });
+  const lateNormal = unpairedLowSurrogate({ hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: "/tmp/x" } });
+  assert.equal(spawnSync("/usr/bin/jq", ["-e", ".note"], { input: lateProbe }).status, 0);
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const ran = join(dir, "ran");
+  const mem = `touch '${ran}'; ${printing(nonoAllowJson)}`;
+  const [probe, normal] = await Promise.all([
+    runWithOpenStdin([{ delay: 0, data: lateProbe }], 3750, mem, { edit }),
+    runWithOpenStdin([{ delay: 0, data: lateNormal }], 3750, mem, { edit }),
+  ]);
+  for (const result of [probe, normal]) {
+    assert.deepEqual([result.status, result.stdout], [2, ""]);
+    assert.match(result.stderr, unreadableMessage);
+  }
+  assert.equal(existsSync(ran), false);
+});
+
+test("a probe rewrite must start with a quoted absolute nono path: a relative path is rejected, an absolute one accepted", () => {
+  const relative = hookOutput({ permissionDecision: "allow", updatedInput: { command: "'tools/nono' run --allow x -- sh -c 'pwd'" } });
+  const rootLevel = hookOutput({ permissionDecision: "allow", updatedInput: { command: "'/nono' run x" } });
+  for (const edit of [(text: string) => text, ...parserFallbacks.map(([, fallback]) => fallback)]) {
+    assert.deepEqual([run(probeInput, printing(relative), { edit }).status, run(probeInput, printing(relative), { edit }).stdout], [2, ""]);
+    assert.equal(run(probeInput, printing(nonoAllowJson), { edit }).stdout, `${nonoAllowJson}\n`);
+    assert.equal(run(probeInput, printing(rootLevel), { edit }).stdout, `${rootLevel}\n`);
+  }
+});
+
+test("malformed input is blocked as unreadable", () => {
   const result = run("{broken", "exit 0");
-  assert.equal(result.status, 0);
-  assert.match(systemMessageOf(result.stdout), /not exactly one JSON object/);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, unreadableMessage);
 });
 
 test("a slow output parser is cut at the deadline: a probe call exits 2, a normal call exits 0 with a warning, both before 30 s", () => {
@@ -863,22 +885,22 @@ test("a slow output parser is cut at the deadline: a probe call exits 2, a norma
   assert.ok(normal.elapsed < 30000, `took ${normal.elapsed} ms`);
 });
 
-test("a reader that dies after reading the input exits 2 for probe text and 0 with a warning otherwise", () => {
+test("a reader that dies after reading the input blocks a probe and a normal call", () => {
   const edit = (text: string) => text.replace("exit 0 if $got == 0;", 'die "reader broke" if $got == 0;');
-  assert.equal(run(probeInput, printing(nonoAllowJson), { edit }).status, 2);
-  const normal = run(normalInput, printing(denyJson), { edit });
-  assert.equal(normal.status, 0);
-  assert.match(systemMessageOf(normal.stdout), /could not be read completely/);
-  assert.doesNotMatch(normal.stdout, /permissionDecision/);
+  for (const input of [probeInput, normalInput]) {
+    const result = run(input, printing(nonoAllowJson), { edit });
+    assert.deepEqual([result.status, result.stdout], [2, ""]);
+    assert.match(result.stderr, unreadableMessage);
+  }
 });
 
-test("a reader that fails before reading anything exits 0 with a warning and mem is not started", () => {
+test("a reader that fails before reading anything blocks the call and mem is not started", () => {
   const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
   const ran = join(dir, "ran");
   const edit = (text: string) => text.replace("my $window = shift @ARGV;", 'die "reader broke";');
   const result = run(normalInput, `touch '${ran}'; exit 0`, { dir, edit });
-  assert.equal(result.status, 0);
-  assert.match(systemMessageOf(result.stdout), /could not be read completely/);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, unreadableMessage);
   assert.equal(existsSync(ran), false);
 });
 
@@ -899,18 +921,17 @@ test("an open stdin holding one complete event is classified at the deadline: th
   assert.equal(existsSync(ran), false);
 });
 
-test("with perl unavailable an open stdin is read with a bounded loop: a probe prefix exits 2 and a normal prefix exits 0 with a warning, both before 30 s", async () => {
+test("with perl unavailable an open stdin is read with a bounded loop: a probe prefix and a normal prefix both exit 2, before 30 s", async () => {
   const edit = (text: string) => text.replace("perl_bin=/usr/bin/perl", "perl_bin=/nonexistent/perl");
   const [normal, probe] = await Promise.all([
     runWithOpenStdin([{ delay: 0, data: '{"hook_event_name":"PreToolUse","tool_name":"Read",' }], null, "exit 0", { edit }),
     runWithOpenStdin([{ delay: 0, data: '{"hook_event_name":"PreToolUse","tool_name":"Bash","agent_type":"probe-reviewer",' }], null, "exit 0", { edit }),
   ]);
-  assert.equal(normal.status, 0);
-  assert.match(systemMessageOf(normal.stdout), /not complete within the 20s hook budget/);
+  assert.deepEqual([normal.status, normal.stdout], [2, ""]);
+  assert.match(normal.stderr, unreadableMessage);
   assert.ok(normal.elapsed < 30000, `took ${normal.elapsed} ms`);
-  assert.equal(probe.status, 2);
-  assert.equal(probe.stdout, "");
-  assert.match(probe.stderr, /not complete within the 20s hook budget/);
+  assert.deepEqual([probe.status, probe.stdout], [2, ""]);
+  assert.match(probe.stderr, unreadableMessage);
   assert.ok(probe.elapsed < 30000, `took ${probe.elapsed} ms`);
 });
 
