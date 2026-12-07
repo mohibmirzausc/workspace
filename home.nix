@@ -5,25 +5,29 @@ let
   htmlPagesServer = pkgs.callPackage ./programs/html-pages-server { };
   htmlPagesDir = "${config.home.homeDirectory}/html-pages";
 
-  liveAgentFiles =
+  liveAgentLinks =
     let
       checkout = "${config.home.homeDirectory}/src/workspace/programs/agents";
       linksFor = subdir: target:
         let root = ./programs/agents + "/${subdir}"; in
-        builtins.listToAttrs (map
+        map
           (file:
             let relative = lib.removePrefix "./" (lib.path.removePrefix root file); in
-            lib.nameValuePair "${target}/${relative}" {
-              source = config.lib.file.mkOutOfStoreSymlink "${checkout}/${subdir}/${relative}";
-              force = true;
-            })
-          (lib.filesystem.listFilesRecursive root));
+            { name = "${target}/${relative}"; checkoutPath = "${checkout}/${subdir}/${relative}"; })
+          (lib.filesystem.listFilesRecursive root);
     in
     linksFor "skills" ".claude/skills"
-    // linksFor "prompts" ".claude/commands"
-    // linksFor "skills" ".pi/agent/skills"
-    // linksFor "prompts" ".pi/agent/prompts"
-    // linksFor "pi-subagents" ".pi/agent/agents";
+    ++ linksFor "prompts" ".claude/commands"
+    ++ linksFor "skills" ".pi/agent/skills"
+    ++ linksFor "prompts" ".pi/agent/prompts"
+    ++ linksFor "pi-subagents" ".pi/agent/agents";
+
+  liveAgentFiles = builtins.listToAttrs (map
+    (link: lib.nameValuePair link.name {
+      source = config.lib.file.mkOutOfStoreSymlink link.checkoutPath;
+      force = true;
+    })
+    liveAgentLinks);
 
   # One global instructions file per harness, assembled from
   # programs/agents/instructions/: shared.md first, then <harness>.md. An empty
@@ -316,6 +320,20 @@ in
   # reproducible. ~/.pi/agent/skills is a real directory whose entries are
   # individually symlinked by home-manager, so an extra sibling survives
   # activation. Skipped quietly when the package is not installed.
+  home.activation.checkLiveAgentFiles = lib.hm.dag.entryBefore ["writeBoundary"] ''
+    missing=0
+    for path in ${lib.concatMapStringsSep " " lib.escapeShellArg (lib.unique (map (link: link.checkoutPath) liveAgentLinks))}; do
+      if [ ! -f "$path" ]; then
+        echo "live agent file missing in the main checkout: $path" >&2
+        missing=1
+      fi
+    done
+    if [ "$missing" = 1 ]; then
+      echo "Run git pull --ff-only in ~/src/workspace (main), then install again." >&2
+      exit 1
+    fi
+  '';
+
   home.activation.linkMomentumSkillForPi = lib.hm.dag.entryAfter ["writeBoundary"] ''
     MOMENTUM_SKILL="$HOME/.pi/agent/git/github.com/mechanical-orchard/momentum-tracker/plugins/momentum/skills/momentum"
     if [ -d "$MOMENTUM_SKILL" ]; then

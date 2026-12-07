@@ -19,6 +19,8 @@ symlinked to `~/.claude/skills` and `~/.claude/commands` from there.
 
 Guards, skills, prompts and the reply style load live from the `~/src/workspace` main checkout; nobody edits the main checkout, and all changes go through worktrees and PRs (Mohib, AQ-0250 A, 2026-12-07).
 
+Each shared skill, prompt and Pi agent file is its own link into the main checkout. An edit to an existing file shows after `git pull --ff-only` there; a running Pi session needs `/reload` for prompt templates. Adding, deleting or renaming a file needs a pull and an install together. Install stops if a linked file is missing from the main checkout.
+
 ## Activation
 
 These files are symlinked to `~/.claude/` via home-manager configuration in `home.nix`.
