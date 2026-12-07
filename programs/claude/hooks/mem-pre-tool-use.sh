@@ -3,11 +3,12 @@ set -u
 
 jq_bin=/usr/bin/jq
 perl_bin=/usr/bin/perl
-cat_bin=/bin/cat
 total_budget=20
 cleanup_reserve=3
 mem_window=$((total_budget - cleanup_reserve))
+parse_window=$((total_budget - 2))
 output_cap=1048576
+perl_cmd=(/usr/bin/env -u PERL_UNICODE -u PERL5OPT -u PERL5LIB -u PERLLIB -u PERL5DB "$perl_bin" -C0)
 
 reader='
 use strict;
@@ -15,30 +16,27 @@ use Time::HiRes qw(time);
 my $window = shift @ARGV;
 my $start = time;
 my $end = $start + $window;
-my $buffer = "";
-my $complete = 0;
+binmode STDIN;
+binmode STDOUT;
+$| = 1;
+printf "%.6f\n", $start;
 while (1) {
   my $left = $end - time;
-  last if $left <= 0;
+  exit 3 if $left <= 0;
   my $rin = "";
   vec($rin, 0, 1) = 1;
   my $ready = select(my $rout = $rin, undef, undef, $left);
   next if $ready < 0 && $!{EINTR};
-  last if $ready < 0;
+  exit 4 if $ready < 0;
   next if $ready == 0;
   my $got = sysread(STDIN, my $chunk, 65536);
   if (!defined $got) {
     next if $!{EINTR};
-    last;
+    exit 4;
   }
-  if ($got == 0) {
-    $complete = 1;
-    last;
-  }
-  $buffer .= $chunk;
+  exit 0 if $got == 0;
+  print $chunk;
 }
-printf "%s %.6f\n", $complete ? "complete" : "incomplete", $start;
-print $buffer;
 '
 
 json_check='
@@ -49,7 +47,7 @@ use B;
 my ($mode, $rewrite) = @ARGV;
 my $text = do { local $/; binmode STDIN; <STDIN> };
 exit 1 unless defined $text;
-my $codec = JSON::PP->new->utf8->canonical;
+my $codec = JSON::PP->new->utf8->canonical->allow_bignum;
 my $value = eval { $codec->decode($text) };
 exit 1 unless ref $value eq "HASH";
 sub is_string {
@@ -169,41 +167,92 @@ mentions_probe() {
   esac
 }
 
+supervise() {
+  local data=$1 window=$2 result lead
+  shift 2
+  sup_outcome=""
+  sup_output=""
+  if [ ! -x "$perl_bin" ]; then
+    sup_output=$(printf '%s' "$data" | "$@" 2>/dev/null)
+    sup_outcome="exit $?"
+    return 0
+  fi
+  result=$(printf '%s' "$data" | "${perl_cmd[@]}" -e "$supervisor" "$start_time" "$window" "$output_cap" "$@" 2>/dev/null) || return 1
+  lead=${result:0:64}
+  sup_outcome=${lead%%$'\n'*}
+  sup_output=${result:$((${#sup_outcome} + 1))}
+  return 0
+}
+
+read_without_perl() {
+  local end=$((SECONDS + mem_window)) byte status
+  input=""
+  while :; do
+    byte=""
+    IFS= read -r -d '' -t $((end - SECONDS)) -n 1 byte
+    status=$?
+    input+=$byte
+    if [ "$SECONDS" -ge "$end" ]; then
+      read_state=deadline
+      return 0
+    fi
+    [ "$status" -ne 0 ] && return 0
+  done
+}
+
+classify_input() {
+  flags=""
+  if [ -x "$jq_bin" ]; then
+    if supervise "$input" "$parse_window" "$jq_bin" -s -r '
+      if length == 1 and (.[0] | type) == "object" then
+        .[0] | [(.agent_type == "probe-reviewer"), (.tool_name == "SubagentHandback"), (.tool_name == "Bash")]
+        | map(if . then "1" else "0" end) | join("")
+      else error("not exactly one object") end' && [ "$sup_outcome" = "exit 0" ]; then
+      flags=$sup_output
+    fi
+  fi
+  case "$flags" in
+    [01][01][01]) ;;
+    *)
+      flags=""
+      if [ -x "$perl_bin" ] && supervise "$input" "$parse_window" "${perl_cmd[@]}" -e "$json_check" classify && [ "$sup_outcome" = "exit 0" ]; then
+        flags=$sup_output
+      fi
+      ;;
+  esac
+}
+
 read_state=complete
 start_time=""
+input=""
 if [ -x "$perl_bin" ]; then
-  raw=$("$perl_bin" -e "$reader" "$mem_window" 2>/dev/null) || raw=""
+  raw=$("${perl_cmd[@]}" -e "$reader" "$mem_window" 2>/dev/null)
+  reader_status=$?
   lead=${raw:0:64}
   header=${lead%%$'\n'*}
-  input=${raw:$((${#header} + 1))}
-  read_state=${header%% *}
-  start_time=${header#* }
+  case "$header" in
+    *[!0-9.]*|"") input=$raw ;;
+    *)
+      start_time=$header
+      input=${raw:$((${#header} + 1))}
+      ;;
+  esac
+  case "$reader_status" in
+    0) ;;
+    3) read_state=deadline ;;
+    *) read_state=failed ;;
+  esac
+  [ -z "$start_time" ] && read_state=failed
 else
-  input=$("$cat_bin")
+  read_without_perl
 fi
 
-if [ "$read_state" != complete ]; then
+if [ "$read_state" = failed ]; then
   mentions_probe "$input"
-  fail "the hook input was not complete within the ${total_budget}s hook budget" warn
+  fail "the hook input could not be read completely" warn
 fi
 
-flags=""
-if [ -x "$jq_bin" ]; then
-  flags=$(printf '%s' "$input" | "$jq_bin" -s -r '
-    if length == 1 and (.[0] | type) == "object" then
-      .[0] | [(.agent_type == "probe-reviewer"), (.tool_name == "SubagentHandback"), (.tool_name == "Bash")]
-      | map(if . then "1" else "0" end) | join("")
-    else error("not exactly one object") end' 2>/dev/null) || flags=""
-fi
-case "$flags" in
-  [01][01][01]) ;;
-  *)
-    flags=""
-    if [ -x "$perl_bin" ]; then
-      flags=$(printf '%s' "$input" | "$perl_bin" -e "$json_check" classify 2>/dev/null) || flags=""
-    fi
-    ;;
-esac
+classify_input
 case "$flags" in
   [01][01][01])
     [ "${flags:0:1}" = 1 ] && is_probe=1
@@ -212,6 +261,7 @@ case "$flags" in
     ;;
   *)
     mentions_probe "$input"
+    [ "$read_state" = deadline ] && fail "the hook input was not complete within the ${total_budget}s hook budget" warn
     fail "the hook input is not exactly one JSON object and could not be checked" warn
     ;;
 esac
@@ -219,6 +269,10 @@ esac
 [ "$is_handback" -eq 1 ] && exit 0
 
 guarded=$is_probe
+
+if [ "$read_state" = deadline ]; then
+  fail "the hook input was not complete within the ${total_budget}s hook budget" warn
+fi
 
 mem_bin="/etc/profiles/per-user/${USER:-}/bin/mem"
 if [ ! -x "$mem_bin" ]; then
@@ -231,14 +285,11 @@ if [ ! -x "$perl_bin" ]; then
   fail "$perl_bin is missing" warn
 fi
 
-if supervised=$(printf '%s' "$input" | "$perl_bin" -e "$supervisor" "$start_time" "$mem_window" "$output_cap" "$mem_bin" hook claude pre-tool-use 2>/dev/null); then
-  :
-else
+if ! supervise "$input" "$mem_window" "$mem_bin" hook claude pre-tool-use; then
   fail "the mem supervisor could not run" warn
 fi
-lead=${supervised:0:64}
-outcome=${lead%%$'\n'*}
-output=${supervised:$((${#outcome} + 1))}
+outcome=$sup_outcome
+output=$sup_output
 
 case "$outcome" in
   "exit 0") ;;
@@ -270,7 +321,7 @@ allow_rewrite=0
 canonical=""
 canonical_parsed=0
 if [ -x "$jq_bin" ]; then
-  if canonical=$(printf '%s' "$output" | "$jq_bin" -s -c --argjson rewrite "$allow_rewrite" '
+  if supervise "$output" "$parse_window" "$jq_bin" -s -c --argjson rewrite "$allow_rewrite" '
     if length == 1 and (.[0] | type) == "object" then
       .[0].hookSpecificOutput as $h
       | if ($h | type) == "object" and $h.hookEventName == "PreToolUse" then
@@ -282,14 +333,15 @@ if [ -x "$jq_bin" ]; then
             {hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: {command: $h.updatedInput.command}}}
           else empty end
         else empty end
-    else empty end' 2>/dev/null); then
+    else empty end' && [ "$sup_outcome" = "exit 0" ]; then
+    canonical=$sup_output
     canonical_parsed=1
-  else
-    canonical=""
   fi
 fi
 if [ "$canonical_parsed" -eq 0 ]; then
-  canonical=$(printf '%s' "$output" | "$perl_bin" -e "$json_check" canonical "$allow_rewrite" 2>/dev/null) || canonical=""
+  if supervise "$output" "$parse_window" "${perl_cmd[@]}" -e "$json_check" canonical "$allow_rewrite" && [ "$sup_outcome" = "exit 0" ]; then
+    canonical=$sup_output
+  fi
 fi
 if [ -n "$canonical" ]; then
   printf '%s\n' "$canonical"

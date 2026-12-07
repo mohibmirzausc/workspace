@@ -27,6 +27,9 @@ const plainAllowJson = hookOutput({ permissionDecision: "allow" });
 const rewrittenWithoutNonoJson = hookOutput({ permissionDecision: "allow", updatedInput: { command: "pwd" } });
 const denyJson = hookOutput({ permissionDecision: "deny", permissionDecisionReason: "no" });
 
+const unquotedBignumDenyJson = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":123456789012345678901234567890}}';
+const quotedBignumDenyJson = hookOutput({ permissionDecision: "deny", permissionDecisionReason: "123456789012345678901234567890" });
+
 type Options = { dir?: string; path?: string; timeout?: number; edit?: (text: string) => string };
 
 function run(stdin: string, fakeMem: string | null, options: Options = {}) {
@@ -491,6 +494,19 @@ for (const [label, edit] of parserFallbacks) {
     assert.match(systemMessageOf(result.stdout), /could not be checked/);
   });
 
+  test(`${label} an unquoted 30-digit permissionDecisionReason is not a string, so it is warned and not forwarded as a deny`, () => {
+    const normal = run(normalInput, printing(unquotedBignumDenyJson), { edit });
+    assert.equal(normal.status, 0);
+    assert.match(systemMessageOf(normal.stdout), /not a PreToolUse deny/);
+    assert.doesNotMatch(normal.stdout, /permissionDecision/);
+    assert.deepEqual([run(probeInput, printing(unquotedBignumDenyJson), { edit }).status], [2]);
+  });
+
+  test(`${label} the same 30 digits in a quoted permissionDecisionReason are forwarded as a deny`, () => {
+    const result = run(normalInput, printing(quotedBignumDenyJson), { edit });
+    assert.deepEqual([result.status, result.stdout], [0, `${quotedBignumDenyJson}\n`]);
+  });
+
   test(`${label} a normal call with empty mem output exits 0 silently`, () => {
     const result = run(normalInput, "exit 0", { edit });
     assert.deepEqual([result.status, result.stdout, result.stderr], [0, "", ""]);
@@ -510,6 +526,14 @@ test("with neither jq nor perl a probe-text call exits 2, any other call exits 0
 
 test("with jq and perl present, a normal call that mentions probe-reviewer only in tool_input is a normal call", () => {
   assert.deepEqual([run(mainSessionAgentLaunchInput, null).status, run(mainSessionAgentLaunchInput, printing(denyJson)).stdout], [0, `${denyJson}\n`]);
+});
+
+test("with jq an unquoted 30-digit permissionDecisionReason is warned and the quoted one is forwarded", () => {
+  const unquoted = run(normalInput, printing(unquotedBignumDenyJson));
+  assert.equal(unquoted.status, 0);
+  assert.match(systemMessageOf(unquoted.stdout), /not a PreToolUse deny/);
+  const quoted = run(normalInput, printing(quotedBignumDenyJson));
+  assert.deepEqual([quoted.status, quoted.stdout], [0, `${quotedBignumDenyJson}\n`]);
 });
 
 test("an escaped value probe call is a probe with jq", () => {
@@ -723,4 +747,113 @@ test("the settings command blocks a probe on a mem failure under the same startu
   const { result } = runSettingsCommand(probeInput, "exit 3", {});
   assert.equal(result.status, 2);
   assert.equal(result.stdout, "");
+});
+
+function fakeJq(body: string) {
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  writeFileSync(join(dir, "fake-jq"), `#!/bin/sh\n${body}\n`);
+  chmodSync(join(dir, "fake-jq"), 0o755);
+  const edit = (text: string) => text.replace("jq_bin=/usr/bin/jq", `jq_bin=${dir}/fake-jq`).replace("total_budget=20", "total_budget=8");
+  return { dir, edit };
+}
+
+function timed<T>(action: () => T) {
+  const started = Date.now();
+  const value = action();
+  return { value, elapsed: Date.now() - started };
+}
+
+test("a slow input parser is cut at the deadline: a probe call exits 2, a normal call exits 0 with a warning, both before 30 s", () => {
+  const { dir, edit } = fakeJq("exec /bin/sleep 60");
+  const probe = timed(() => run(probeInput, "exit 0", { dir, edit, timeout: 40000 }));
+  assert.equal(probe.value.status, 2);
+  assert.equal(probe.value.stdout, "");
+  assert.ok(probe.elapsed < 30000, `took ${probe.elapsed} ms`);
+  const normal = timed(() => run(normalInput, "exit 0", { dir, edit, timeout: 40000 }));
+  assert.equal(normal.value.status, 0);
+  assert.match(systemMessageOf(normal.value.stdout), /could not be checked/);
+  assert.ok(normal.elapsed < 30000, `took ${normal.elapsed} ms`);
+});
+
+test("a slow output parser is cut at the deadline: a probe call exits 2, a normal call exits 0 with a warning, both before 30 s", () => {
+  const { dir, edit } = fakeJq('case "$*" in *--argjson*) exec /bin/sleep 60 ;; esac\nexec /usr/bin/jq "$@"');
+  const probe = timed(() => run(probeInput, printing(nonoAllowJson), { dir, edit, timeout: 40000 }));
+  assert.deepEqual([probe.value.status, probe.value.stdout], [2, ""]);
+  assert.ok(probe.elapsed < 30000, `took ${probe.elapsed} ms`);
+  const normal = timed(() => run(normalInput, printing(denyJson), { dir, edit, timeout: 40000 }));
+  assert.equal(normal.value.status, 0);
+  assert.match(systemMessageOf(normal.value.stdout), /not a PreToolUse deny/);
+  assert.doesNotMatch(normal.value.stdout, /permissionDecision/);
+  assert.ok(normal.elapsed < 30000, `took ${normal.elapsed} ms`);
+});
+
+test("a reader that dies after reading the input exits 2 for probe text and 0 with a warning otherwise", () => {
+  const edit = (text: string) => text.replace("exit 0 if $got == 0;", 'die "reader broke" if $got == 0;');
+  assert.equal(run(probeInput, printing(nonoAllowJson), { edit }).status, 2);
+  const normal = run(normalInput, printing(denyJson), { edit });
+  assert.equal(normal.status, 0);
+  assert.match(systemMessageOf(normal.stdout), /could not be read completely/);
+  assert.doesNotMatch(normal.stdout, /permissionDecision/);
+});
+
+test("a reader that fails before reading anything exits 0 with a warning and mem is not started", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const ran = join(dir, "ran");
+  const edit = (text: string) => text.replace("my $window = shift @ARGV;", 'die "reader broke";');
+  const result = run(normalInput, `touch '${ran}'; exit 0`, { dir, edit });
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /could not be read completely/);
+  assert.equal(existsSync(ran), false);
+});
+
+test("an open stdin holding one complete event is classified at the deadline: the escaped-value probe exits 2 and the main-session Agent launch exits 0 with a warning", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const ran = join(dir, "ran");
+  const edit = (text: string) => text.replace("total_budget=20", "total_budget=8");
+  const [probe, normal] = await Promise.all([
+    runWithOpenStdin([{ delay: 0, data: escapedValueProbeInput }], null, `touch '${ran}'; ${printing(nonoAllowJson)}`, { edit }),
+    runWithOpenStdin([{ delay: 0, data: mainSessionAgentLaunchInput }], null, `touch '${ran}'; ${printing(denyJson)}`, { edit }),
+  ]);
+  assert.equal(probe.status, 2);
+  assert.equal(probe.stdout, "");
+  assert.match(probe.stderr, /not complete within the 8s hook budget/);
+  assert.equal(normal.status, 0);
+  assert.match(systemMessageOf(normal.stdout), /not complete within the 8s hook budget/);
+  assert.doesNotMatch(normal.stdout, /permissionDecision/);
+  assert.equal(existsSync(ran), false);
+});
+
+test("with perl unavailable an open stdin is read with a bounded loop: a probe prefix exits 2 and a normal prefix exits 0 with a warning, both before 30 s", async () => {
+  const edit = (text: string) => text.replace("perl_bin=/usr/bin/perl", "perl_bin=/nonexistent/perl");
+  const [normal, probe] = await Promise.all([
+    runWithOpenStdin([{ delay: 0, data: '{"hook_event_name":"PreToolUse","tool_name":"Read",' }], null, "exit 0", { edit }),
+    runWithOpenStdin([{ delay: 0, data: '{"hook_event_name":"PreToolUse","tool_name":"Bash","agent_type":"probe-reviewer",' }], null, "exit 0", { edit }),
+  ]);
+  assert.equal(normal.status, 0);
+  assert.match(systemMessageOf(normal.stdout), /not complete within the 20s hook budget/);
+  assert.ok(normal.elapsed < 30000, `took ${normal.elapsed} ms`);
+  assert.equal(probe.status, 2);
+  assert.equal(probe.stdout, "");
+  assert.match(probe.stderr, /not complete within the 20s hook budget/);
+  assert.ok(probe.elapsed < 30000, `took ${probe.elapsed} ms`);
+});
+
+test("with perl unavailable a stdin that closes is read whole, and a normal call is warned about the missing perl", () => {
+  const edit = (text: string) => text.replace("perl_bin=/usr/bin/perl", "perl_bin=/nonexistent/perl");
+  const result = run(`${normalInput}\n`, "exit 0", { edit });
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /perl is missing/);
+  assert.equal(run(probeInput, "exit 0", { edit }).status, 2);
+});
+
+test("the settings command keeps the exact rewrite and deny with PERL_UNICODE=I and PERL5OPT, PERL5LIB, PERLLIB and PERL5DB set to junk", () => {
+  const junk = { PERL_UNICODE: "I", PERL5OPT: "-MNoSuchModuleXyz -Mstrict", PERL5LIB: "/nonexistent/lib", PERLLIB: "/nonexistent/lib", PERL5DB: "BEGIN { die 1 }" };
+  const probe = runSettingsCommand(probeInput, printing(nonoAllowJson), junk).result;
+  assert.deepEqual([probe.status, probe.stdout], [0, `${nonoAllowJson}\n`]);
+  const unicodeProbe = runSettingsCommand(envelope({ tool_name: "Bash", agent_type: "probe-reviewer", tool_input: { command: "echo caf\u00e9 \u2603" } }), printing(nonoAllowJson), junk).result;
+  assert.deepEqual([unicodeProbe.status, unicodeProbe.stdout], [0, `${nonoAllowJson}\n`]);
+  const normal = runSettingsCommand(normalInput, printing(denyJson), junk).result;
+  assert.deepEqual([normal.status, normal.stdout], [0, `${denyJson}\n`]);
+  const blocked = runSettingsCommand(probeInput, "exit 3", junk).result;
+  assert.deepEqual([blocked.status, blocked.stdout], [2, ""]);
 });
