@@ -121,7 +121,6 @@ in
     (callPackage ./programs/git-worktree-switcher.nix {} )
     (callPackage ./programs/claude-session.nix {} )
     htmlPagesServer  # `html-pages-server`: local gallery at localhost:3333
-    (callPackage ./programs/claude-code-tools/aichat-search.nix {} )
     (callPackage ./programs/claude-code-tools/package.nix {} )
     # Agent CLI tools that stand in for MCP servers -- see
     # programs/agents/tools/default.nix for why.

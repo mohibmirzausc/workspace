@@ -72,7 +72,6 @@
     }
   },
   "enabledPlugins": {
-    "superpowers@superpowers-marketplace": true,
     "momentum@momentum-tracker": true
   },
   "alwaysThinkingEnabled": false,
