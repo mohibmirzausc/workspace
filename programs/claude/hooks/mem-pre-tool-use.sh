@@ -3,9 +3,9 @@ set -u
 
 jq_bin=/usr/bin/jq
 perl_bin=/usr/bin/perl
-head_bin=/usr/bin/head
+cat_bin=/bin/cat
 mem_deadline=20
-io_cap=1048576
+output_cap=1048576
 
 supervisor='
 use strict;
@@ -67,7 +67,7 @@ print $buffer;
 exit(($status & 127) ? 128 + ($status & 127) : $status >> 8);
 '
 
-input=$("$head_bin" -c "$io_cap")
+input=$("$cat_bin")
 
 is_probe=0
 is_handback=0
@@ -117,7 +117,7 @@ if [ ! -x "$perl_bin" ]; then
   fail "$perl_bin is missing" warn
 fi
 
-if output=$(printf '%s' "$input" | "$perl_bin" -e "$supervisor" "$mem_deadline" "$io_cap" "$mem_bin" hook claude pre-tool-use); then
+if output=$(printf '%s' "$input" | "$perl_bin" -e "$supervisor" "$mem_deadline" "$output_cap" "$mem_bin" hook claude pre-tool-use); then
   :
 else
   status=$?
@@ -125,7 +125,7 @@ else
     fail "mem hook claude pre-tool-use did not answer within ${mem_deadline}s" warn
   fi
   if [ "$status" -eq 143 ]; then
-    fail "mem hook claude pre-tool-use printed more than $io_cap bytes" warn
+    fail "mem hook claude pre-tool-use printed more than $output_cap bytes" warn
   fi
   fail "mem hook claude pre-tool-use failed with exit $status" warn
 fi

@@ -144,6 +144,13 @@ test("a probe call with mem output of more than 1 MiB exits 2", () => {
   assert.deepEqual([result.status, result.stdout], [2, ""]);
 });
 
+test("a normal Write input of about 2 MiB reaches mem whole, so mem's ledger deny is printed", () => {
+  const largeWrite = envelope({ tool_name: "Write", tool_input: { file_path: "/home/u/ledger/entry.md", content: "x".repeat(2 * 1024 * 1024) } });
+  const denyIfLedger = `/usr/bin/jq -e '.tool_input.file_path | contains("/ledger/")' >/dev/null 2>&1 && printf '%s\\n' '${denyJson}'; exit 0`;
+  const result = run(largeWrite, denyIfLedger, { timeout: 30000 });
+  assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
+});
+
 test("a probe deny is printed as the canonical object with exit 0", () => {
   const result = run(probeInput, printing(denyJson));
   assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
