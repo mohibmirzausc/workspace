@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { subagentStartOutput } from "./subagent-start.ts";
+import { stripHeader, subagentStartOutput } from "./subagent-start.ts";
 
 const entry = join(import.meta.dirname, "subagent-start.ts");
 
@@ -59,6 +59,10 @@ test("the Claude Code notes block follows the body", () => {
   assert.ok(text.includes("## Claude Code notes"));
   assert.ok(text.includes("contact_supervisor does not exist"));
   assert.ok(text.includes("watchdog_diff does not exist"));
+  assert.ok(text.includes("return the full result in your final message unless the task asks for a file"));
+  assert.ok(text.includes("Ignore Pi extension and subagentOnlyExtensions setup"));
+  assert.ok(text.includes("Write files only when the task gives you ownership of them"));
+  assert.ok(text.includes("override any Pi-specific mechanics"));
   assert.ok(text.indexOf("Second paragraph.") < text.indexOf("## Claude Code notes"));
 });
 
@@ -92,11 +96,92 @@ test("a missing body file prints nothing, exits 0 and says why on stderr", () =>
   const home = mkdtempSync(join(tmpdir(), "claude-subagent-start-empty-"));
   const run = runEntry(input("reviewer"), home);
   assert.deepEqual([run.status, run.stdout], [0, ""]);
-  assert.match(run.stderr, /no Pi agent file for reviewer/);
+  assert.match(run.stderr, /no usable Pi agent file for reviewer/);
 });
 
 test("invalid JSON prints nothing and exits 0", () => {
   const run = runEntry("not json", fakeHome());
   assert.deepEqual([run.status, run.stdout], [0, ""]);
   assert.notEqual(run.stderr, "");
+});
+
+const userFile = (home: string) => join(home, ".pi", "agent", "agents", "scout.md");
+
+function withUserSlot(prepare: (file: string) => void): string {
+  const home = fakeHome();
+  mkdirSync(join(home, ".pi", "agent", "agents"), { recursive: true });
+  prepare(userFile(home));
+  return home;
+}
+
+test("a leading BOM before the header is stripped", () => {
+  assert.equal(stripHeader("\uFEFF---\nname: x\n---\nBODY\n"), "BODY");
+});
+
+test("a CRLF header is stripped", () => {
+  assert.equal(stripHeader("---\r\nname: x\r\n---\r\nBODY\r\n"), "BODY");
+});
+
+test("an empty header is stripped", () => {
+  assert.equal(stripHeader("---\n---\nBODY\n"), "BODY");
+});
+
+test("a header closed at end of file leaves an empty body", () => {
+  assert.equal(stripHeader("---\nname: x\n---"), "");
+});
+
+test("a body line of four dashes is not a header marker", () => {
+  assert.equal(stripHeader("---\nname: x\n----\nstill header\n---\nBODY\n"), "BODY");
+  assert.equal(stripHeader("BODY\n----\nmore\n"), "BODY\n----\nmore");
+});
+
+test("a line starting with three dashes and text is not a marker", () => {
+  assert.equal(stripHeader("---text\nBODY\n"), "---text\nBODY");
+  assert.equal(stripHeader("---\nname: x\n---text\n---\nBODY\n"), "BODY");
+});
+
+test("a file without an opening marker is the body", () => {
+  assert.equal(stripHeader("\n  BODY\n---\nmore\n"), "BODY\n---\nmore");
+});
+
+test("an unterminated header makes the whole file the body", () => {
+  assert.equal(stripHeader("---\nname: x\nBODY\n"), "---\nname: x\nBODY");
+});
+
+test("a directory in the user slot falls back to the builtin", () => {
+  const home = withUserSlot((file) => mkdirSync(file));
+  assert.ok(context(subagentStartOutput(input("scout"), home)).startsWith(BUILTIN_BODIES.scout));
+});
+
+test("an oversize user file is skipped for the builtin", () => {
+  const home = withUserSlot((file) => writeFileSync(file, `USER BODY\n${"x".repeat(256 * 1024)}`));
+  assert.ok(context(subagentStartOutput(input("scout"), home)).startsWith(BUILTIN_BODIES.scout));
+});
+
+test("a user file of exactly 256 KiB is read", () => {
+  const home = withUserSlot((file) => writeFileSync(file, `USER BODY\n${"x".repeat(256 * 1024 - 10)}`));
+  assert.ok(context(subagentStartOutput(input("scout"), home)).startsWith("USER BODY"));
+});
+
+test("an unreadable user file falls back to the builtin", { skip: process.getuid?.() === 0 }, () => {
+  const home = withUserSlot((file) => writeFileSync(file, "USER BODY\n", { mode: 0o000 }));
+  assert.ok(context(subagentStartOutput(input("scout"), home)).startsWith(BUILTIN_BODIES.scout));
+});
+
+test("a FIFO in the user slot falls back to the builtin without hanging", { timeout: 10000 }, () => {
+  const home = withUserSlot((file) => {
+    const made = spawnSync("mkfifo", [file]);
+    assert.equal(made.status, 0);
+  });
+  const run = runEntry(input("scout"), home);
+  assert.equal(run.status, 0);
+  assert.ok(JSON.parse(run.stdout).hookSpecificOutput.additionalContext.startsWith(BUILTIN_BODIES.scout));
+});
+
+test("with no usable file left there is no output", () => {
+  const home = withUserSlot((file) => mkdirSync(file));
+  const builtin = join(home, ".pi", "agent", "npm", "node_modules", "pi-subagents", "agents", "scout.md");
+  rmSync(builtin);
+  mkdirSync(builtin);
+  assert.equal(subagentStartOutput(input("scout"), home), null);
 });
