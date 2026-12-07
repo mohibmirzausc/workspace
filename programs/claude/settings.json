@@ -43,18 +43,20 @@
         ]
       },
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "matcher": "^(?!SubagentHandback$)",
         "hooks": [
           {
             "type": "command",
-            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude pre-tool-use || exit 1"
+            "command": "/bin/bash -p \"$HOME/.claude/hooks/mem-pre-tool-use.sh\"",
+            "timeout": 30,
+            "onFailure": "block"
           }
         ]
       }
     ],
     "SubagentStart": [
       {
-        "matcher": "scout|worker|reviewer|delegate",
+        "matcher": "scout|worker|reviewer|delegate|probe-reviewer",
         "hooks": [
           {
             "type": "command",

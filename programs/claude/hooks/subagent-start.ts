@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } fro
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const SUBAGENT_TYPES = ["scout", "worker", "reviewer", "delegate"];
+const SUBAGENT_TYPES = ["scout", "worker", "reviewer", "delegate", "probe-reviewer"];
 const MAX_AGENT_FILE_BYTES = 256 * 1024;
 
 const CLAUDE_CODE_NOTES = `## Claude Code notes
@@ -10,7 +10,9 @@ You run inside Claude Code, not Pi. Tool names in the instructions above map to 
 contact_supervisor does not exist: put open questions in your final report.
 mem_log and mem_ask: use the \`mem log\` and \`mem ask\` CLI in Bash if available.
 watchdog_diff does not exist: if your task contains no diff, say so in your report and review what you can read.
-The reviewer type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect.
+The \`reviewer\` type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect.
+The \`probe-reviewer\` type has only Bash: every Bash command runs inside the nono sandbox in a scratch folder, and its other tools are denied. The \`mem\` CLI is denied inside the sandbox, so put findings in the final report.
+For \`probe-reviewer\`, the Pi text about the sandbox does not match Claude exactly: the network is limited to what the sandbox policy allows, not absent, and writes go to the scratch folder plus the system temp folders (/tmp and /var/folders), not the scratch folder alone.
 Output files such as context.md are not collected: return the full result in your final message unless the task asks for a file.
 Ignore Pi extension and subagentOnlyExtensions setup. Write files only when the task gives you ownership of them.
 These Claude Code notes override any Pi-specific mechanics in the instructions above.`;
