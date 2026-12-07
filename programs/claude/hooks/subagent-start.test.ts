@@ -14,6 +14,7 @@ const BUILTIN_BODIES: Record<string, string> = {
   worker: "You are `worker`: the implementation subagent.",
   reviewer: "You are a disciplined review subagent.",
   delegate: "You are a delegated agent.",
+  "probe-reviewer": "You are a review subagent that can run commands to check what it reviews.",
 };
 
 function fakeHome(): string {
@@ -61,7 +62,7 @@ test("the Claude Code notes block follows the body", () => {
   assert.ok(text.includes("contact_supervisor does not exist"));
   assert.ok(text.includes("watchdog_diff does not exist"));
   assert.ok(text.includes("Only if Bash is available and Grep or Glob is missing, use rg, find and ls in Bash"));
-  assert.ok(text.includes("The reviewer type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect"));
+  assert.ok(text.includes("The `reviewer` type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect"));
   assert.ok(text.includes("return the full result in your final message unless the task asks for a file"));
   assert.ok(text.includes("Ignore Pi extension and subagentOnlyExtensions setup"));
   assert.ok(text.includes("Write files only when the task gives you ownership of them"));
@@ -76,6 +77,14 @@ test("a user file wins over the builtin", () => {
   const text = context(subagentStartOutput(input("scout"), home));
   assert.ok(text.startsWith("USER SCOUT BODY"));
   assert.ok(!text.includes(BUILTIN_BODIES.scout));
+});
+
+test("the notes keep the reviewer's no-Bash line apart from probe-reviewer", () => {
+  const text = context(subagentStartOutput(input("probe-reviewer"), fakeHome()));
+  assert.ok(text.includes("The `reviewer` type has no Bash and never runs commands:"));
+  assert.ok(!text.includes("A reviewer has no Bash"));
+  assert.ok(text.includes("The `probe-reviewer` type has only Bash: every Bash command runs inside the nono sandbox in a scratch folder, and its other tools are denied."));
+  assert.ok(text.includes("The `mem` CLI is denied inside the sandbox, so put findings in the final report."));
 });
 
 test("an unknown agent type gets no output", () => {
