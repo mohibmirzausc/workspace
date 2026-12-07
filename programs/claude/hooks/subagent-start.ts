@@ -5,7 +5,7 @@ import { join } from "node:path";
 const SUBAGENT_TYPES = ["scout", "worker", "reviewer", "delegate"];
 
 const CLAUDE_CODE_NOTES = `## Claude Code notes
-You run inside Claude Code, not Pi. Tool names in the instructions above map to Claude Code tools: read is Read, grep is Grep, find and ls are Glob or Bash, bash is Bash, edit is Edit, write is Write.
+You run inside Claude Code, not Pi. Tool names in the instructions above map to Claude Code tools: read is Read, bash is Bash, edit is Edit, write is Write. For grep, find and ls use the Grep or Glob tool if you have it, else rg, find and ls in Bash.
 contact_supervisor does not exist: put open questions in your final report.
 mem_log and mem_ask: use the \`mem log\` and \`mem ask\` CLI in Bash if available.
 watchdog_diff does not exist: use git diff in Bash if you have Bash.
