@@ -113,7 +113,7 @@
             "type": "command",
             "asyncRewake": true,
             "timeout": 3600,
-            "command": "command -v mem >/dev/null 2>&1 || exit 0; exec mem hook claude ask-waiter"
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; export MEM_HOOK_PARENT=$PPID; exec mem hook claude ask-waiter"
           }
         ]
       }
@@ -153,7 +153,7 @@
             "type": "command",
             "asyncRewake": true,
             "timeout": 3600,
-            "command": "command -v mem >/dev/null 2>&1 || exit 0; exec mem hook claude ask-waiter"
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; export MEM_HOOK_PARENT=$PPID; exec mem hook claude ask-waiter"
           }
         ]
       }
