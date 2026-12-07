@@ -40,6 +40,15 @@
             "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/permission-gate.ts\""
           }
         ]
+      },
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude pre-tool-use"
+          }
+        ]
       }
     ],
     "Stop": [
@@ -58,6 +67,17 @@
           {
             "type": "command",
             "command": "bash ~/.claude/hooks/tool-after.sh"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude session-start"
           }
         ]
       }
