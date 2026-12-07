@@ -130,6 +130,17 @@
           }
         ]
       }
+    ],
+    "Notification": [
+      {
+        "matcher": "idle_prompt",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude stop || exit 1"
+          }
+        ]
+      }
     ]
   },
   "extraKnownMarketplaces": {
