@@ -242,6 +242,11 @@ in
       recursive = true;
       force = true;
     };
+    ".claude/agents" = {
+      source = ./programs/claude/agents;
+      recursive = true;
+      force = true;
+    };
 
     # Pi (pi.dev). The binary comes from the pi-coding-agent brew in darwin.nix.
     #
