@@ -106,6 +106,16 @@
             "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude stop || exit 1"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "asyncRewake": true,
+            "timeout": 3600,
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; exec mem hook claude ask-waiter"
+          }
+        ]
       }
     ],
     "SessionEnd": [
@@ -133,6 +143,17 @@
           {
             "type": "command",
             "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude session-start || exit 1"
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "asyncRewake": true,
+            "timeout": 3600,
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; exec mem hook claude ask-waiter"
           }
         ]
       }
