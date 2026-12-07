@@ -38,7 +38,7 @@ function run(stdin: string, fakeMem: string | null, options: Options = {}) {
     writeFileSync(path, options.edit(readFileSync(script, "utf8")));
   }
   const env = { ...process.env, USER: "no-such-user", PATH: options.path ?? `${dir}:/usr/bin:/bin` };
-  return spawnSync("/bin/bash", [path], { input: stdin, encoding: "utf8", env, timeout: options.timeout ?? 15000 });
+  return spawnSync("/bin/bash", ["-p", path], { input: stdin, encoding: "utf8", env, timeout: options.timeout ?? 15000 });
 }
 
 function printing(...jsons: string[]) {
@@ -77,7 +77,7 @@ test("a probe-reviewer call with mem exiting 1 exits 2", () => {
   assert.match(result.stderr, /probe-reviewer/);
 });
 
-test("a normal call prints mem's output unchanged with exit 0", () => {
+test("a normal call prints mem's deny as the same canonical object with exit 0", () => {
   const result = run(normalInput, printing(denyJson));
   assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
 });
@@ -85,20 +85,63 @@ test("a normal call prints mem's output unchanged with exit 0", () => {
 test("a normal call with non-JSON mem output exits 0 with a systemMessage and no raw text", () => {
   const result = run(normalInput, "echo not-json-garbage");
   assert.equal(result.status, 0);
-  assert.match(systemMessageOf(result.stdout), /not one JSON object/);
+  assert.match(systemMessageOf(result.stdout), /not a PreToolUse deny/);
   assert.doesNotMatch(result.stdout, /not-json-garbage/);
 });
 
 test("a normal call with two JSON objects from mem exits 0 with a systemMessage and no mem output", () => {
   const result = run(normalInput, printing(denyJson, plainAllowJson));
   assert.equal(result.status, 0);
-  assert.match(systemMessageOf(result.stdout), /not one JSON object/);
+  assert.match(systemMessageOf(result.stdout), /not a PreToolUse deny/);
   assert.doesNotMatch(result.stdout, /permissionDecision/);
 });
 
-test("a normal call with one valid deny object from mem forwards it unchanged", () => {
-  const result = run(normalInput, printing(denyJson));
+test("a normal call with a deny carrying extra fields prints a rebuilt canonical deny", () => {
+  const noisy = JSON.stringify({
+    systemMessage: "hi",
+    hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "no", updatedInput: { command: "x" } },
+  });
+  const result = run(normalInput, printing(noisy));
   assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
+});
+
+const droppedBecauseNotADeny = [
+  ["a schema-invalid systemMessage", '{"systemMessage":7}'],
+  ["a hookSpecificOutput without hookEventName", JSON.stringify({ hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: "no" } })],
+  ["a deny with a non-string reason", hookOutput({ permissionDecision: "deny", permissionDecisionReason: 7 })],
+  ["a deny with the wrong hookEventName", JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", permissionDecision: "deny", permissionDecisionReason: "no" } })],
+  ["an allow", plainAllowJson],
+  ["an allow with a nono rewrite", nonoAllowJson],
+  ["an empty object", "{}"],
+  ["malformed text", "{broken}"],
+] as const;
+
+for (const [name, json] of droppedBecauseNotADeny) {
+  test(`a normal call with ${name} from mem exits 0 with the fixed warning and no mem output`, () => {
+    const result = run(normalInput, printing(json));
+    assert.equal(result.status, 0);
+    assert.deepEqual(Object.keys(JSON.parse(result.stdout)), ["systemMessage"]);
+    assert.match(systemMessageOf(result.stdout), /not a PreToolUse deny/);
+    assert.doesNotMatch(result.stdout, /permissionDecision|broken/);
+  });
+}
+
+test("a normal Bash call with a nono rewrite from mem is not forwarded", () => {
+  const bashInput = envelope({ tool_name: "Bash", tool_input: { command: "pwd" } });
+  const result = run(bashInput, printing(nonoAllowJson));
+  assert.match(systemMessageOf(result.stdout), /not a PreToolUse deny/);
+  assert.doesNotMatch(result.stdout, /nono/);
+});
+
+test("a normal call with mem output of more than 1 MiB exits 0 with a warning", () => {
+  const result = run(normalInput, "head -c 2097152 /dev/zero | tr '\\0' x", { timeout: 30000 });
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /printed more than 1048576 bytes/);
+});
+
+test("a probe call with mem output of more than 1 MiB exits 2", () => {
+  const result = run(probeInput, "head -c 2097152 /dev/zero | tr '\\0' x", { timeout: 30000 });
+  assert.deepEqual([result.status, result.stdout], [2, ""]);
 });
 
 test("a probe deny is printed as the canonical object with exit 0", () => {
@@ -289,9 +332,41 @@ test("without jq a probe SubagentHandback is blocked, which is why the matcher e
   assert.equal(run(handbackInput, "exit 0", { edit: withoutJq }).status, 2);
 });
 
-test("without jq a normal call still reaches mem and exits 0", () => {
-  const result = run(normalInput, printing(denyJson), { edit: withoutJq });
-  assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
+test("without jq a normal call still reaches mem, and any non-empty answer becomes the fixed warning", () => {
+  const recorded = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const stdinFile = join(recorded, "stdin.json");
+  const result = run(normalInput, `cat > '${stdinFile}'\n${printing(denyJson)}`, { dir: recorded, edit: withoutJq });
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /not a PreToolUse deny/);
+  assert.doesNotMatch(result.stdout, /permissionDecision/);
+  assert.equal(readFileSync(stdinFile, "utf8"), normalInput);
+});
+
+test("without jq a normal call with empty mem output exits 0 silently", () => {
+  const result = run(normalInput, "exit 0", { edit: withoutJq });
+  assert.deepEqual([result.status, result.stdout, result.stderr], [0, "", ""]);
+});
+
+test("without jq a normal call with malformed mem output {broken} gets the fixed warning and no raw text", () => {
+  const result = run(normalInput, printing("{broken}"), { edit: withoutJq });
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /not a PreToolUse deny/);
+  assert.doesNotMatch(result.stdout, /broken/);
+});
+
+test("without jq a normal envelope with a nested agent_type probe-reviewer is treated as a probe and exits 2", () => {
+  assert.equal(run(nestedProbeInput, null, { edit: withoutJq }).status, 2);
+  assert.deepEqual([run(nestedProbeInput, printing(denyJson), { edit: withoutJq }).status], [2]);
+});
+
+test("without jq a probe envelope with an escaped top-level key exits 2 with mem missing and with mem answering", () => {
+  assert.equal(run(escapedKeyProbeInput, null, { edit: withoutJq }).status, 2);
+  assert.equal(run(escapedKeyProbeInput, printing(nonoAllowJson), { edit: withoutJq }).status, 2);
+});
+
+test("without jq a call whose text does not contain probe-reviewer is a normal call", () => {
+  assert.deepEqual([run(normalInput, null, { edit: withoutJq }).status], [0]);
+  assert.deepEqual([run("{broken", null, { edit: withoutJq }).status], [0]);
 });
 
 test("the wrapper works with a PATH that holds nothing but mem", () => {
@@ -320,4 +395,102 @@ test("a normal call with a mem that answers after the deadline exits 0 with a sy
   const result = run(normalInput, "exec sleep 25", { timeout: 40000 });
   assert.equal(result.status, 0);
   assert.match(systemMessageOf(result.stdout), /did not answer within 20s/);
+});
+
+function slowChildMem(marker: string) {
+  return `sleep ${marker} &\nwait`;
+}
+
+function leftoverSleeps(marker: string) {
+  return spawnSync("/usr/bin/pgrep", ["-f", `sleep ${marker}`], { encoding: "utf8", timeout: 5000 }).stdout.trim();
+}
+
+function settledLeftoverSleeps(marker: string) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (leftoverSleeps(marker) === "") return "";
+    spawnSync("/bin/sleep", ["0.1"], { timeout: 5000 });
+  }
+  return leftoverSleeps(marker);
+}
+
+test("a normal call with a mem whose background child holds stdout returns a warning in under 25 s and leaves no process", () => {
+  const marker = `45.${Date.now()}1`;
+  const started = Date.now();
+  const result = run(normalInput, slowChildMem(marker), { timeout: 40000 });
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /did not answer within 20s/);
+  assert.ok(elapsed < 25000, `took ${elapsed} ms`);
+  assert.equal(settledLeftoverSleeps(marker), "");
+});
+
+test("a probe call with a mem whose background child holds stdout exits 2 in under 25 s and leaves no process", () => {
+  const marker = `45.${Date.now()}2`;
+  const started = Date.now();
+  const result = run(probeInput, slowChildMem(marker), { timeout: 40000 });
+  const elapsed = Date.now() - started;
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /did not answer within 20s/);
+  assert.ok(elapsed < 25000, `took ${elapsed} ms`);
+  assert.equal(settledLeftoverSleeps(marker), "");
+});
+
+test("a mem that exits leaving a background child holding stdout still returns promptly and leaves no process", () => {
+  const marker = `45.${Date.now()}3`;
+  const started = Date.now();
+  const result = run(normalInput, `sleep ${marker} &\nexit 0`, { timeout: 40000 });
+  assert.deepEqual([result.status, result.stdout], [0, ""]);
+  assert.ok(Date.now() - started < 10000);
+  assert.equal(settledLeftoverSleeps(marker), "");
+});
+
+const settingsCommand = (() => {
+  const settings = JSON.parse(readFileSync(join(import.meta.dirname, "..", "settings.json"), "utf8")) as {
+    hooks: { PreToolUse: { hooks: { command: string }[] }[] };
+  };
+  const commands = settings.hooks.PreToolUse.flatMap((entry) => entry.hooks.map((hook) => hook.command)).filter((command) => command.includes("mem-pre-tool-use.sh"));
+  assert.equal(commands.length, 1);
+  return commands[0];
+})();
+
+function runSettingsCommand(stdin: string, fakeMem: string, startupEnv: Record<string, string>) {
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const home = join(dir, "home");
+  mkdirSync(join(home, ".claude", "hooks"), { recursive: true });
+  writeFileSync(join(home, ".claude", "hooks", "mem-pre-tool-use.sh"), readFileSync(script));
+  writeFileSync(join(dir, "mem"), `#!/bin/sh\n${fakeMem}\n`);
+  chmodSync(join(dir, "mem"), 0o755);
+  const banner = join(dir, "banner.sh");
+  writeFileSync(banner, "echo STARTUP-BANNER\n");
+  const env = { ...process.env, HOME: home, USER: "no-such-user", PATH: `${dir}:/usr/bin:/bin`, BASH_ENV: banner, ENV: banner, SHELLOPTS: "errexit", ...startupEnv };
+  return { result: spawnSync("/bin/sh", ["-c", settingsCommand], { input: stdin, encoding: "utf8", env, timeout: 15000 }), dir };
+}
+
+test("the settings command starts the wrapper in privileged mode", () => {
+  assert.match(settingsCommand, /^\/bin\/bash -p "\$HOME\/\.claude\/hooks\/mem-pre-tool-use\.sh"$/);
+});
+
+test("without -p the same BASH_ENV banner would corrupt the output, so the next tests have teeth", () => {
+  const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
+  const banner = join(dir, "banner.sh");
+  writeFileSync(banner, "echo STARTUP-BANNER\n");
+  const result = spawnSync("/bin/bash", ["-c", "echo body"], { encoding: "utf8", env: { ...process.env, BASH_ENV: banner }, timeout: 5000 });
+  assert.equal(result.stdout, "STARTUP-BANNER\nbody\n");
+});
+
+test("the settings command keeps a probe's exact canonical rewrite with BASH_ENV printing a banner and SHELLOPTS=errexit", () => {
+  const { result } = runSettingsCommand(probeInput, printing(nonoAllowJson), {});
+  assert.deepEqual([result.status, result.stdout], [0, `${nonoAllowJson}\n`]);
+});
+
+test("the settings command gives a normal mem failure exit 0 and exactly one systemMessage under the same startup environment", () => {
+  const { result } = runSettingsCommand(normalInput, "echo broke >&2; exit 3", {});
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /failed with exit 3/);
+});
+
+test("the settings command blocks a probe on a mem failure under the same startup environment", () => {
+  const { result } = runSettingsCommand(probeInput, "exit 3", {});
+  assert.equal(result.status, 2);
+  assert.equal(result.stdout, "");
 });

@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bash \"$HOME/.claude/hooks/mem-pre-tool-use.sh\"",
+            "command": "/bin/bash -p \"$HOME/.claude/hooks/mem-pre-tool-use.sh\"",
             "timeout": 30,
             "onFailure": "block"
           }
