@@ -119,7 +119,6 @@ in
     pre-commit     # Git pre-commit hooks
     (callPackage ./programs/yaks.nix {} )
     (callPackage ./programs/git-worktree-switcher.nix {} )
-    (callPackage ./programs/claude-session.nix {} )
     htmlPagesServer  # `html-pages-server`: local gallery at localhost:3333
     (callPackage ./programs/claude-code-tools/package.nix {} )
     # Agent CLI tools that stand in for MCP servers -- see
@@ -385,20 +384,6 @@ in
       echo "warning: could not merge pi-subagent overrides into $SETTINGS (invalid JSON?)"
     fi
     rm -f "$tmp"
-  '';
-
-  # Clone agentic practice logs repository if it doesn't exist
-  home.activation.cloneLogsRepo = lib.hm.dag.entryAfter ["writeBoundary"] ''
-    LOGS_DIR="$HOME/.claude/claude_accessible/agentic-practice-logs"
-
-    if [ ! -d "$LOGS_DIR/.git" ]; then
-      $DRY_RUN_CMD mkdir -p "$HOME/.claude/claude_accessible"
-      if ! $DRY_RUN_CMD ${pkgs.git}/bin/git clone git@github.com:mohibmirzausc/agentic-practice-logs.git "$LOGS_DIR" 2>&1; then
-        echo "Warning: Failed to clone agentic-practice-logs repository."
-        echo "This is expected if you don't have SSH keys set up for GitHub."
-        echo "You can manually clone it later or set up SSH keys."
-      fi
-    fi
   '';
 
   # Install LinearMouse config as a writable copy (not a symlink) so the
