@@ -51,6 +51,17 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "matcher": "scout|worker|reviewer|delegate",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/subagent-start.ts\""
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
