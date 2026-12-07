@@ -65,7 +65,11 @@ if [ "$status" -ne 0 ]; then
 fi
 
 if [ "$guarded" -eq 0 ]; then
-  [ -n "$output" ] && printf '%s\n' "$output"
+  [ -z "$output" ] && exit 0
+  if [ -x "$jq_bin" ] && ! printf '%s' "$output" | "$jq_bin" -s -e 'length == 1 and (.[0] | type) == "object"' >/dev/null 2>&1; then
+    fail "mem hook claude pre-tool-use printed output that is not one JSON object, so it was dropped" warn
+  fi
+  printf '%s\n' "$output"
   exit 0
 fi
 

@@ -82,6 +82,25 @@ test("a normal call prints mem's output unchanged with exit 0", () => {
   assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
 });
 
+test("a normal call with non-JSON mem output exits 0 with a systemMessage and no raw text", () => {
+  const result = run(normalInput, "echo not-json-garbage");
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /not one JSON object/);
+  assert.doesNotMatch(result.stdout, /not-json-garbage/);
+});
+
+test("a normal call with two JSON objects from mem exits 0 with a systemMessage and no mem output", () => {
+  const result = run(normalInput, printing(denyJson, plainAllowJson));
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /not one JSON object/);
+  assert.doesNotMatch(result.stdout, /permissionDecision/);
+});
+
+test("a normal call with one valid deny object from mem forwards it unchanged", () => {
+  const result = run(normalInput, printing(denyJson));
+  assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
+});
+
 test("a probe deny is printed as the canonical object with exit 0", () => {
   const result = run(probeInput, printing(denyJson));
   assert.deepEqual([result.status, result.stdout], [0, `${denyJson}\n`]);
