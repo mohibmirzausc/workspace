@@ -235,16 +235,6 @@ in
       force = true;
     };
 
-    # Pi (pi.dev). The binary comes from the pi-coding-agent brew in darwin.nix.
-    #
-    # Only the read-only content directories are managed here. ~/.pi/agent/
-    # settings.json, auth.json, trust.json and models-store.json are all
-    # written by pi at runtime (theme, lastChangelogVersion, the default model
-    # saved with Ctrl+S in the model picker, per-project trust decisions), so
-    # symlinking them into the read-only Nix store would make pi fail on write
-    # -- the same EACCES trap documented for claude plugins in
-    # programs/claude/README.md. They stay mutable and unmanaged.
-
     # Reply-style reminder: the extension appends ~/.pi/agent/reply-style.md to every
     # prompt typed in a Pi window (not to messages, notices or subagent tasks), so
     # the rule sits next to the question and long sessions don't dilute it.
