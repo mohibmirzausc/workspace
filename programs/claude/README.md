@@ -15,12 +15,17 @@ This directory contains my Claude Code configuration, managed via Nix home-manag
   - **Memory hooks** (`SessionStart` for `startup|resume|clear|compact`, `PreToolUse` for `Write|Edit|MultiEdit|NotebookEdit|Bash`) - run `mem hook claude session-start` and `mem hook claude pre-tool-use`, the shared memory's own CLI (owned by `~/src/memory`, see its `docs/claude-code.md`). `mem` runs in place from the `~/src/memory` checkout, so Pi's extension and Claude use the same memory code with no copy here. Session start gives Claude the memory guidance and catalog, and after a compaction `START_HERE.md`; it also sets `MEM_AGENT=claude-$USER`, `MEM_SESSION` and `MEM_HARNESS=claude-code` through `CLAUDE_ENV_FILE`, so `mem log` in Bash writes the session's own ledger file. The guard denies the same writes and commands as Pi's memory guard. Off with `MEM_DISABLE=1`. Without `mem` on `PATH` (`features.memory` off) both hooks do nothing.
   - **subagent-start.ts** - SubagentStart hook for `scout|worker|reviewer|delegate`, run live from `~/src/workspace` with `node`: adds Pi's own agent body for that type as `additionalContext`, plus a short Claude Code notes block (tool name mapping, no `contact_supervisor`/`watchdog_diff`, return the full result in the final message unless the task asks for a file, ignore Pi extension setup, write files only when the task gives ownership; these notes override Pi-specific mechanics). It reads exactly two paths, in order: the Pi user file `~/.pi/agent/agents/<type>.md`, then the pi-subagents package builtin `~/.pi/agent/npm/node_modules/pi-subagents/agents/<type>.md`; it does not repeat Pi's full agent discovery (project agents, settings overrides). A candidate counts only if it is a regular file of at most 256 KiB (symlinks are followed and, like the files, are trusted local config); the file is opened non-blocking and checked and read through that one descriptor; a directory, FIFO, oversize or unreadable file is skipped for the next candidate. The header is stripped by whole-line `---` markers (optional BOM, CRLF ok, empty header ok); a file with no opening marker or an unterminated header is used whole. The Claude side is only the header files in `agents/` (name, description from Pi, Claude tool names, `model: inherit`), installed to `~/.claude/agents/` as store-backed links, not copies; the reviewer has only `Read, Grep, Glob`, like Pi's read-only reviewer (no Bash). An unlisted agent type prints nothing to stdout or stderr; no usable body file prints a line on stderr; bad input prints its error on stderr; all exit 0, so Claude gets a plain subagent. `CLAUDE_SUBAGENT_HOME` replaces the home directory for tests.
 
-The hooks marked "run live" read their code and text from the `~/src/workspace`
-main checkout at each prompt or tool call, in Claude and in Pi alike. A change
-there reaches every running session at once. So keep the main checkout on
-`main`, clean, matching `origin/main`: change these files only in a worktree
-(`.worktrees/<topic>`), through a PR, then `git pull --ff-only` in the main
-checkout.
+The scripts marked "run live" are run from the `~/src/workspace` main checkout
+on each matching Claude event, so a change there reaches every running Claude
+session at once. Pi reads the same checkout: it rereads `reply-style.md` on
+each typed prompt, but it loads its extension code (`reply-style.ts`,
+`no-comments.ts`) once, so a code change reaches a Pi session only after it
+reloads its extensions (`/reload` or a restart). Some text and rules come from
+elsewhere: the subagent bodies from the installed `~/.pi/agent/agents`, the
+permission-gate rules from the pi-guardrails checkout. So keep the main
+checkout on `main`, clean, matching `origin/main`: change these files only in a
+worktree (`.worktrees/<topic>`), through a PR, then `git pull --ff-only` in the
+main checkout.
 
 Only Claude-specific config lives here. Skills and commands are shared with
 Pi and live in `programs/agents/` — see `programs/agents/README.md`. They are
