@@ -5,6 +5,26 @@ let
   htmlPagesServer = pkgs.callPackage ./programs/html-pages-server { };
   htmlPagesDir = "${config.home.homeDirectory}/html-pages";
 
+  liveAgentFiles =
+    let
+      checkout = "${config.home.homeDirectory}/src/workspace/programs/agents";
+      linksFor = subdir: target:
+        let root = ./programs/agents + "/${subdir}"; in
+        builtins.listToAttrs (map
+          (file:
+            let relative = lib.removePrefix "./" (lib.path.removePrefix root file); in
+            lib.nameValuePair "${target}/${relative}" {
+              source = config.lib.file.mkOutOfStoreSymlink "${checkout}/${subdir}/${relative}";
+              force = true;
+            })
+          (lib.filesystem.listFilesRecursive root));
+    in
+    linksFor "skills" ".claude/skills"
+    // linksFor "prompts" ".claude/commands"
+    // linksFor "skills" ".pi/agent/skills"
+    // linksFor "prompts" ".pi/agent/prompts"
+    // linksFor "pi-subagents" ".pi/agent/agents";
+
   # One global instructions file per harness, assembled from
   # programs/agents/instructions/: shared.md first, then <harness>.md. An empty
   # (or missing) harness file adds nothing. See
@@ -169,7 +189,7 @@ in
 
   # Home Manager is pretty good at managing dotfiles. The primary way to manage
   # plain files is through 'home.file'.
-  home.file = {
+  home.file = liveAgentFiles // {
     # # Building this configuration will create a copy of 'dotfiles/screenrc' in
     # # the Nix store. Activating the configuration will then make '~/.screenrc' a
     # # symlink to the Nix store copy.
@@ -215,36 +235,6 @@ in
       force = true;
     };
 
-    # Harness-neutral agent content, shared by Claude Code and Pi.
-    #
-    # programs/agents/ is the single source of truth: skills follow the Agent
-    # Skills standard (agentskills.io) that both harnesses implement, and the
-    # prompts are plain Markdown that both read. Each harness gets a symlink to
-    # the same directory rather than its own copy, so there is nothing to keep
-    # in sync and no opportunity for the two to drift.
-    #
-    # Verified against pi 0.85.1 before the move: pi loads these unmodified.
-    #   pi --skill           programs/agents/skills            -> discovered
-    #   pi --prompt-template programs/agents/prompts           -> loaded
-    #   pi --prompt-template programs/agents/prompts /grill-me -> expanded
-    # The last one is end-to-end: a real ported prompt runs as a slash
-    # command under pi, not merely a file pi tolerates.
-    #
-    # Naming differs per harness for the same content, which is why these are
-    # four entries and not two:
-    #   skills  -> ~/.claude/skills    and ~/.pi/agent/skills
-    #   prompts -> ~/.claude/commands  and ~/.pi/agent/prompts
-    ".claude/commands" = {
-      source = ./programs/agents/prompts;
-      recursive = true;
-      force = true;
-    };
-    ".claude/skills" = {
-      source = ./programs/agents/skills;
-      recursive = true;
-      force = true;
-    };
-
     # Pi (pi.dev). The binary comes from the pi-coding-agent brew in darwin.nix.
     #
     # Only the read-only content directories are managed here. ~/.pi/agent/
@@ -254,16 +244,6 @@ in
     # symlinking them into the read-only Nix store would make pi fail on write
     # -- the same EACCES trap documented for claude plugins in
     # programs/claude/README.md. They stay mutable and unmanaged.
-    ".pi/agent/skills" = {
-      source = ./programs/agents/skills;
-      recursive = true;
-      force = true;
-    };
-    ".pi/agent/prompts" = {
-      source = ./programs/agents/prompts;
-      recursive = true;
-      force = true;
-    };
 
     # Reply-style reminder: the extension appends ~/.pi/agent/reply-style.md to every
     # prompt typed in a Pi window (not to messages, notices or subagent tasks), so
@@ -273,15 +253,6 @@ in
     ".pi/agent/extensions/reply-style.ts".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/pi/extensions/reply-style.ts";
     ".pi/agent/reply-style.md".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/agents/reply-style.md";
     ".pi/agent/extensions/no-comments.ts".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/pi/extensions/no-comments.ts";
-
-    # Custom pi-subagents agents (user scope: ~/.pi/agent/agents/*.md), next to the
-    # builtins. recursive keeps the directory real, so pi-subagents can still write
-    # its own files there (eject, disable). See programs/agents/pi-subagents/.
-    ".pi/agent/agents" = {
-      source = ./programs/agents/pi-subagents;
-      recursive = true;
-      force = true;
-    };
   };
 
   # Home Manager can also manage your environment variables through

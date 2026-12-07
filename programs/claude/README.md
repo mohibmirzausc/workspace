@@ -17,6 +17,8 @@ Only Claude-specific config lives here. Skills and commands are shared with
 Pi and live in `programs/agents/` — see `programs/agents/README.md`. They are
 symlinked to `~/.claude/skills` and `~/.claude/commands` from there.
 
+Guards, skills, prompts and the reply style load live from the `~/src/workspace` main checkout; nobody edits the main checkout, and all changes go through worktrees and PRs (Mohib, AQ-0250 A, 2026-12-07).
+
 ## Activation
 
 These files are symlinked to `~/.claude/` via home-manager configuration in `home.nix`.
