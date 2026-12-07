@@ -87,6 +87,11 @@ test("the notes keep the reviewer's no-Bash line apart from probe-reviewer", () 
   assert.ok(text.includes("The `mem` CLI is denied inside the sandbox, so put findings in the final report."));
 });
 
+test("the probe-reviewer notes state the Claude sandbox network and write limits", () => {
+  const text = context(subagentStartOutput(input("probe-reviewer"), fakeHome()));
+  assert.ok(text.includes("the network is limited to what the sandbox policy allows, not absent, and writes go to the scratch folder plus the system temp folders (/tmp and /var/folders), not the scratch folder alone."));
+});
+
 test("an unknown agent type gets no output", () => {
   assert.equal(subagentStartOutput(input("general-purpose"), fakeHome()), null);
   assert.equal(subagentStartOutput(JSON.stringify({ hook_event_name: "SubagentStart" }), fakeHome()), null);

@@ -7,8 +7,10 @@ total_budget=20
 cleanup_reserve=3
 mem_window=$((total_budget - cleanup_reserve))
 parse_window=$((total_budget - 2))
+parser_fallback_slice=3
+input_jq_window=$((parse_window - parser_fallback_slice))
 output_cap=1048576
-perl_cmd=(/usr/bin/env -u PERL_UNICODE -u PERL5OPT -u PERL5LIB -u PERLLIB -u PERL5DB "$perl_bin" -C0)
+perl_cmd=(/usr/bin/env -u PERL_UNICODE -u PERL5OPT -u PERL5LIB -u PERLLIB -u PERL5DB -u PERLIO "$perl_bin" -C0)
 
 reader='
 use strict;
@@ -45,7 +47,9 @@ use warnings;
 use JSON::PP;
 use B;
 my ($mode, $rewrite) = @ARGV;
-my $text = do { local $/; binmode STDIN; <STDIN> };
+binmode STDIN;
+binmode STDOUT;
+my $text = do { local $/; <STDIN> };
 exit 1 unless defined $text;
 my $codec = JSON::PP->new->utf8->canonical->allow_bignum;
 my $value = eval { $codec->decode($text) };
@@ -62,7 +66,7 @@ sub is_exactly {
 }
 if ($mode eq "classify") {
   print join("", map { $_ ? "1" : "0" } (
-    is_exactly($value->{agent_type}, "probe-reviewer"),
+    is_string($value->{agent_type}) && index($value->{agent_type}, "probe-reviewer") == 0,
     is_exactly($value->{tool_name}, "SubagentHandback"),
     is_exactly($value->{tool_name}, "Bash"),
   ));
@@ -89,7 +93,15 @@ use strict;
 use POSIX ":sys_wait_h";
 use Time::HiRes qw(time sleep);
 my ($start, $window, $cap, @cmd) = @ARGV;
+binmode STDOUT;
+my $end = $start + $window;
+if ($end - time <= 0) {
+  print "timeout\n";
+  exit 0;
+}
 pipe(my $reader, my $writer) or exit 126;
+binmode $reader;
+binmode $writer;
 my $pid = fork();
 exit 126 unless defined $pid;
 if ($pid == 0) {
@@ -103,7 +115,6 @@ if ($pid == 0) {
 }
 setpgrp($pid, $pid);
 close $writer;
-my $end = $start + $window;
 my ($buffer, $eof, $status, $reaped) = ("", 0, 0, 0);
 my $stop = sub {
   my $outcome = shift;
@@ -202,10 +213,11 @@ read_without_perl() {
 
 classify_input() {
   flags=""
+  classify_unknown=1
   if [ -x "$jq_bin" ]; then
-    if supervise "$input" "$parse_window" "$jq_bin" -s -r '
+    if supervise "$input" "$input_jq_window" "$jq_bin" -s -r '
       if length == 1 and (.[0] | type) == "object" then
-        .[0] | [(.agent_type == "probe-reviewer"), (.tool_name == "SubagentHandback"), (.tool_name == "Bash")]
+        .[0] | [((.agent_type | type) == "string" and (.agent_type | startswith("probe-reviewer"))), (.tool_name == "SubagentHandback"), (.tool_name == "Bash")]
         | map(if . then "1" else "0" end) | join("")
       else error("not exactly one object") end' && [ "$sup_outcome" = "exit 0" ]; then
       flags=$sup_output
@@ -215,8 +227,11 @@ classify_input() {
     [01][01][01]) ;;
     *)
       flags=""
-      if [ -x "$perl_bin" ] && supervise "$input" "$parse_window" "${perl_cmd[@]}" -e "$json_check" classify && [ "$sup_outcome" = "exit 0" ]; then
-        flags=$sup_output
+      if [ -x "$perl_bin" ] && supervise "$input" "$parse_window" "${perl_cmd[@]}" -e "$json_check" classify; then
+        case "$sup_outcome" in
+          "exit 0") flags=$sup_output ;;
+          "exit 1") classify_unknown=0 ;;
+        esac
       fi
       ;;
   esac
@@ -262,6 +277,7 @@ case "$flags" in
   *)
     mentions_probe "$input"
     [ "$read_state" = deadline ] && fail "the hook input was not complete within the ${total_budget}s hook budget" warn
+    [ "$classify_unknown" -eq 1 ] && fail "the hook input could not be classified and could not be checked" warn
     fail "the hook input is not exactly one JSON object and could not be checked" warn
     ;;
 esac

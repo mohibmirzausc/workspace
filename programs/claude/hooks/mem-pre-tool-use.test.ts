@@ -12,6 +12,7 @@ const envelope = (fields: Record<string, unknown>) => JSON.stringify({ hook_even
 const normalInput = envelope({ tool_name: "Read", tool_input: { file_path: "/tmp/x" } });
 const probeInput = envelope({ tool_name: "Bash", agent_id: "a1", agent_type: "probe-reviewer", tool_input: { command: "pwd" } });
 const handbackInput = envelope({ tool_name: "SubagentHandback", agent_id: "a1", agent_type: "probe-reviewer", tool_input: { message: "done" } });
+const dockerProbeInput = envelope({ tool_name: "Bash", agent_id: "a1", agent_type: "probe-reviewer-docker", tool_input: { command: "pwd" } });
 const probeReadInput = envelope({ tool_name: "Read", agent_id: "a1", agent_type: "probe-reviewer", tool_input: { file_path: "/tmp/x" } });
 const nestedProbeInput = envelope({ tool_name: "Bash", tool_input: { command: "echo hi", agent_type: "probe-reviewer" } });
 const escapedKeyProbeInput = '{"hook_event_name":"PreToolUse","tool_name":"Bash","agent_id":"a1","agent\\u005ftype":"probe-reviewer","tool_input":{"command":"pwd"}}';
@@ -30,7 +31,7 @@ const denyJson = hookOutput({ permissionDecision: "deny", permissionDecisionReas
 const unquotedBignumDenyJson = '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":123456789012345678901234567890}}';
 const quotedBignumDenyJson = hookOutput({ permissionDecision: "deny", permissionDecisionReason: "123456789012345678901234567890" });
 
-type Options = { dir?: string; path?: string; timeout?: number; edit?: (text: string) => string };
+type Options = { dir?: string; path?: string; timeout?: number; edit?: (text: string) => string; env?: Record<string, string> };
 
 function run(stdin: string, fakeMem: string | null, options: Options = {}) {
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
@@ -44,7 +45,7 @@ function run(stdin: string, fakeMem: string | null, options: Options = {}) {
     path = join(dir, "wrapper.sh");
     writeFileSync(path, options.edit(readFileSync(script, "utf8")));
   }
-  const env = { ...process.env, USER: "no-such-user", PATH: options.path ?? `${dir}:/usr/bin:/bin` };
+  const env = { ...process.env, USER: "no-such-user", PATH: options.path ?? `${dir}:/usr/bin:/bin`, ...options.env };
   return spawnSync("/bin/bash", ["-p", path], { input: stdin, encoding: "utf8", env, timeout: options.timeout ?? 15000 });
 }
 
@@ -372,6 +373,25 @@ test("a probe SubagentHandback exits 0 with mem missing, failing, empty, denying
   }
 });
 
+test("a probe-reviewer-docker call with mem missing exits 2", () => {
+  assert.equal(run(dockerProbeInput, null).status, 2);
+});
+
+test("a probe-reviewer-docker call with an old mem that prints nothing exits 2 naming the missing sandbox", () => {
+  const result = run(dockerProbeInput, "exit 0");
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /this mem has no probe sandbox/);
+});
+
+test("a probe-reviewer-docker call with a deny from mem is forwarded and its sandboxed rewrite is forwarded", () => {
+  const denied = run(dockerProbeInput, printing(denyJson));
+  assert.deepEqual([denied.status, denied.stdout], [0, `${denyJson}\n`]);
+  const rewritten = run(dockerProbeInput, printing(nonoAllowJson));
+  assert.deepEqual([rewritten.status, rewritten.stdout], [0, `${nonoAllowJson}\n`]);
+  assert.equal(run(dockerProbeInput, printing(plainAllowJson)).status, 2);
+  assert.equal(run(dockerProbeInput, printing(rewrittenWithoutNonoJson)).status, 2);
+});
+
 const withoutJq = (text: string) => text.replace("jq_bin=/usr/bin/jq", "jq_bin=/nonexistent/jq");
 const failingJq = (text: string) => text.replace("jq_bin=/usr/bin/jq", "jq_bin=/usr/bin/false");
 const withoutJqOrPerl = (text: string) => withoutJq(text).replace("perl_bin=/usr/bin/perl", "perl_bin=/nonexistent/perl");
@@ -392,6 +412,15 @@ for (const [label, edit] of parserFallbacks) {
 
   test(`${label} a probe call with mem missing exits 2`, () => {
     assert.equal(run(probeInput, null, { edit }).status, 2);
+  });
+
+  test(`${label} a probe-reviewer-docker call is guarded: mem missing or old exits 2, a deny is forwarded`, () => {
+    assert.equal(run(dockerProbeInput, null, { edit }).status, 2);
+    assert.equal(run(dockerProbeInput, "exit 0", { edit }).status, 2);
+    const denied = run(dockerProbeInput, printing(denyJson), { edit });
+    assert.deepEqual([denied.status, denied.stdout], [0, `${denyJson}\n`]);
+    assert.equal(run(dockerProbeInput, printing(nonoAllowJson), { edit }).stdout, `${nonoAllowJson}\n`);
+    assert.equal(run(dockerProbeInput, printing(plainAllowJson), { edit }).status, 2);
   });
 
   test(`${label} a probe SubagentHandback exits 0 silently and mem is not started`, () => {
@@ -763,16 +792,63 @@ function timed<T>(action: () => T) {
   return { value, elapsed: Date.now() - started };
 }
 
-test("a slow input parser is cut at the deadline: a probe call exits 2, a normal call exits 0 with a warning, both before 30 s", () => {
-  const { dir, edit } = fakeJq("exec /bin/sleep 60");
-  const probe = timed(() => run(probeInput, "exit 0", { dir, edit, timeout: 40000 }));
-  assert.equal(probe.value.status, 2);
-  assert.equal(probe.value.stdout, "");
-  assert.ok(probe.elapsed < 30000, `took ${probe.elapsed} ms`);
+const sleepingInputJq = 'case "$*" in *--argjson*) exec /usr/bin/jq "$@" ;; esac\nexec /bin/sleep 60';
+const budgetWithTolerance = 8000 + 2000;
+
+test("a sleeping input jq leaves JSON::PP its own slice: every fixture is classified by JSON::PP within the 8 s budget plus 2 s tolerance", () => {
+  const { dir, edit } = fakeJq(sleepingInputJq);
+  const ran = join(dir, "ran");
+  const mem = `touch '${ran}'; ${printing(nonoAllowJson)}`;
+  const escapedProbe = timed(() => run(escapedValueProbeInput, mem, { dir, edit, timeout: 40000 }));
+  assert.deepEqual([escapedProbe.value.status, escapedProbe.value.stdout], [0, `${nonoAllowJson}\n`]);
+  assert.ok(escapedProbe.elapsed < budgetWithTolerance, `took ${escapedProbe.elapsed} ms`);
+  assert.equal(run(escapedValueProbeInput, "exit 0", { dir, edit, timeout: 40000 }).status, 2);
+  const literalProbe = timed(() => run(probeInput, "exit 0", { dir, edit, timeout: 40000 }));
+  assert.equal(literalProbe.value.status, 2);
+  assert.ok(literalProbe.elapsed < budgetWithTolerance, `took ${literalProbe.elapsed} ms`);
+  const launch = timed(() => run(mainSessionAgentLaunchInput, printing(denyJson), { dir, edit, timeout: 40000 }));
+  assert.deepEqual([launch.value.status, launch.value.stdout], [0, `${denyJson}\n`]);
+  assert.ok(launch.elapsed < budgetWithTolerance, `took ${launch.elapsed} ms`);
   const normal = timed(() => run(normalInput, "exit 0", { dir, edit, timeout: 40000 }));
-  assert.equal(normal.value.status, 0);
-  assert.match(systemMessageOf(normal.value.stdout), /could not be checked/);
-  assert.ok(normal.elapsed < 30000, `took ${normal.elapsed} ms`);
+  assert.deepEqual([normal.value.status, normal.value.stdout], [0, ""]);
+  assert.ok(normal.elapsed < budgetWithTolerance, `took ${normal.elapsed} ms`);
+});
+
+test("a sleeping input jq and an open stdin: the escaped-value probe exits 2 and the main-session Agent launch exits 0 with a warning, mem never run, within the 8 s budget plus 2 s tolerance", async () => {
+  const { dir, edit } = fakeJq(sleepingInputJq);
+  const ran = join(dir, "ran");
+  const [probe, launch] = await Promise.all([
+    runWithOpenStdin([{ delay: 0, data: escapedValueProbeInput }], null, `touch '${ran}'; ${printing(nonoAllowJson)}`, { edit }),
+    runWithOpenStdin([{ delay: 0, data: mainSessionAgentLaunchInput }], null, `touch '${ran}'; ${printing(denyJson)}`, { edit }),
+  ]);
+  assert.equal(probe.status, 2);
+  assert.equal(probe.stdout, "");
+  assert.ok(probe.elapsed < budgetWithTolerance, `took ${probe.elapsed} ms`);
+  assert.equal(launch.status, 0);
+  assert.match(systemMessageOf(launch.stdout), /not complete within the 8s hook budget/);
+  assert.doesNotMatch(launch.stdout, /permissionDecision/);
+  assert.ok(launch.elapsed < budgetWithTolerance, `took ${launch.elapsed} ms`);
+  assert.equal(existsSync(ran), false);
+});
+
+test("when the input jq and JSON::PP both time out the verdict is unknown: probe text exits 2, other input exits 0 with a warning and mem never runs, within the 8 s budget plus 2 s tolerance", () => {
+  const { dir, edit: jqEdit } = fakeJq(sleepingInputJq);
+  const edit = (text: string) => jqEdit(text).replace("my ($mode, $rewrite) = @ARGV;", "sleep 60;");
+  const ran = join(dir, "ran");
+  const probe = timed(() => run(probeInput, `touch '${ran}'; exit 0`, { dir, edit, timeout: 40000 }));
+  assert.equal(probe.value.status, 2);
+  assert.ok(probe.elapsed < budgetWithTolerance, `took ${probe.elapsed} ms`);
+  const escaped = timed(() => run(escapedValueProbeInput, `touch '${ran}'; exit 0`, { dir, edit, timeout: 40000 }));
+  assert.equal(escaped.value.status, 0);
+  assert.match(systemMessageOf(escaped.value.stdout), /could not be classified/);
+  assert.ok(escaped.elapsed < budgetWithTolerance, `took ${escaped.elapsed} ms`);
+  assert.equal(existsSync(ran), false);
+});
+
+test("malformed input is reported as malformed, not unknown", () => {
+  const result = run("{broken", "exit 0");
+  assert.equal(result.status, 0);
+  assert.match(systemMessageOf(result.stdout), /not exactly one JSON object/);
 });
 
 test("a slow output parser is cut at the deadline: a probe call exits 2, a normal call exits 0 with a warning, both before 30 s", () => {
@@ -857,3 +933,31 @@ test("the settings command keeps the exact rewrite and deny with PERL_UNICODE=I 
   const blocked = runSettingsCommand(probeInput, "exit 3", junk).result;
   assert.deepEqual([blocked.status, blocked.stdout], [2, ""]);
 });
+
+const perlioDefault = { PERLIO: ":unix:perlio:utf8" };
+
+test("the settings command keeps a probe verdict with PERLIO=:unix:perlio:utf8 for the escaped-value probe", () => {
+  const rewritten = runSettingsCommand(escapedValueProbeInput, printing(nonoAllowJson), perlioDefault).result;
+  assert.deepEqual([rewritten.status, rewritten.stdout], [0, `${nonoAllowJson}\n`]);
+  const blocked = runSettingsCommand(escapedValueProbeInput, "exit 3", perlioDefault).result;
+  assert.deepEqual([blocked.status, blocked.stdout], [2, ""]);
+  const dockerBlocked = runSettingsCommand(dockerProbeInput, "exit 0", perlioDefault).result;
+  assert.deepEqual([dockerBlocked.status, dockerBlocked.stdout], [2, ""]);
+});
+
+test("the settings command forwards a non-ASCII deny reason byte for byte with PERLIO=:unix:perlio:utf8", () => {
+  const json = hookOutput({ permissionDecision: "deny", permissionDecisionReason: "no caf\u00e9 \u2603 \u{1F512}" });
+  const result = runSettingsCommand(normalInput, printing(json), perlioDefault).result;
+  assert.deepEqual([result.status, result.stdout], [0, `${json}\n`]);
+});
+
+for (const [label, edit] of parserFallbacks) {
+  test(`${label} with PERLIO=:unix:perlio:utf8 the escaped-value probe is a probe and a non-ASCII deny is forwarded byte for byte`, () => {
+    const rewritten = run(escapedValueProbeInput, printing(nonoAllowJson), { edit, env: perlioDefault });
+    assert.deepEqual([rewritten.status, rewritten.stdout], [0, `${nonoAllowJson}\n`]);
+    assert.equal(run(escapedValueProbeInput, "exit 0", { edit, env: perlioDefault }).status, 2);
+    const json = hookOutput({ permissionDecision: "deny", permissionDecisionReason: "no caf\u00e9 \u2603 \u{1F512}" });
+    const denied = run(normalInput, printing(json), { edit, env: perlioDefault });
+    assert.deepEqual([denied.status, denied.stdout], [0, `${json}\n`]);
+  });
+}
