@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude pre-tool-use"
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude pre-tool-use || exit 1"
           }
         ]
       }
@@ -77,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude session-start"
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude session-start || exit 1"
           }
         ]
       }
