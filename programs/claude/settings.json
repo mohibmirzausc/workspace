@@ -41,17 +41,6 @@
             "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/permission-gate.ts\""
           }
         ]
-      },
-      {
-        "matcher": "^(?!SubagentHandback$)",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/bin/bash -p \"$HOME/.claude/hooks/mem-pre-tool-use.sh\"",
-            "timeout": 30,
-            "onFailure": "block"
-          }
-        ]
       }
     ],
     "SubagentStart": [

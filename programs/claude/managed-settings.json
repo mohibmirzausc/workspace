@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(?!SubagentHandback$)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash -p @memPreToolUseScript@",
+            "timeout": 30,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

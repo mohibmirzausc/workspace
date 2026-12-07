@@ -719,30 +719,54 @@ test("a probe call whose stdin closes late is blocked at the shared budget when 
   assert.ok(result.elapsed < 8000, `took ${result.elapsed} ms`);
 });
 
-const settingsCommand = (() => {
-  const settings = JSON.parse(readFileSync(join(import.meta.dirname, "..", "settings.json"), "utf8")) as {
-    hooks: { PreToolUse: { hooks: { command: string }[] }[] };
-  };
-  const commands = settings.hooks.PreToolUse.flatMap((entry) => entry.hooks.map((hook) => hook.command)).filter((command) => command.includes("mem-pre-tool-use.sh"));
-  assert.equal(commands.length, 1);
-  return commands[0];
-})();
+type HookEntry = { matcher: string; hooks: { type: string; command: string; timeout: number; onFailure: string }[] };
+
+const claudeDir = join(import.meta.dirname, "..");
+const userSettings = JSON.parse(readFileSync(join(claudeDir, "settings.json"), "utf8")) as { hooks: { PreToolUse: HookEntry[] } };
+const managedSettingsTemplate = readFileSync(join(claudeDir, "managed-settings.json"), "utf8");
+const managedSettings = JSON.parse(managedSettingsTemplate) as { hooks: { PreToolUse: HookEntry[] } };
+const storeScriptPath = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-mem-pre-tool-use.sh";
+const builtManagedSettings = JSON.parse(managedSettingsTemplate.replaceAll("@memPreToolUseScript@", storeScriptPath)) as { hooks: { PreToolUse: HookEntry[] } };
+const settingsCommand = managedSettings.hooks.PreToolUse[0].hooks[0].command;
 
 function runSettingsCommand(stdin: string, fakeMem: string, startupEnv: Record<string, string>) {
   const dir = mkdtempSync(join(tmpdir(), "mem-pre-tool-use-"));
   const home = join(dir, "home");
-  mkdirSync(join(home, ".claude", "hooks"), { recursive: true });
-  writeFileSync(join(home, ".claude", "hooks", "mem-pre-tool-use.sh"), readFileSync(script));
+  mkdirSync(home, { recursive: true });
+  const installedScript = join(dir, "store-mem-pre-tool-use.sh");
+  writeFileSync(installedScript, readFileSync(script));
   writeFileSync(join(dir, "mem"), `#!/bin/sh\n${fakeMem}\n`);
   chmodSync(join(dir, "mem"), 0o755);
   const banner = join(dir, "banner.sh");
   writeFileSync(banner, "echo STARTUP-BANNER\n");
   const env = { ...process.env, HOME: home, USER: "no-such-user", PATH: `${dir}:/usr/bin:/bin`, BASH_ENV: banner, ENV: banner, SHELLOPTS: "errexit", ...startupEnv };
-  return { result: spawnSync("/bin/sh", ["-c", settingsCommand], { input: stdin, encoding: "utf8", env, timeout: 15000 }), dir };
+  return { result: spawnSync("/bin/sh", ["-c", settingsCommand.replace("@memPreToolUseScript@", installedScript)], { input: stdin, encoding: "utf8", env, timeout: 15000 }), dir };
 }
 
-test("the settings command starts the wrapper in privileged mode", () => {
-  assert.match(settingsCommand, /^\/bin\/bash -p "\$HOME\/\.claude\/hooks\/mem-pre-tool-use\.sh"$/);
+test("the user settings no longer carry the probe wrapper entry", () => {
+  const commands = userSettings.hooks.PreToolUse.flatMap((entry) => entry.hooks.map((hook) => hook.command));
+  assert.deepEqual(commands.filter((command) => command.includes("mem-pre-tool-use")), []);
+  assert.equal(commands.length, 3);
+});
+
+test("the managed settings parse and hold only the probe wrapper PreToolUse entry", () => {
+  assert.deepEqual(Object.keys(managedSettings), ["hooks"]);
+  assert.deepEqual(Object.keys(managedSettings.hooks), ["PreToolUse"]);
+  assert.deepEqual(builtManagedSettings, {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: "^(?!SubagentHandback$)",
+          hooks: [{ type: "command", command: `/bin/bash -p ${storeScriptPath}`, timeout: 30, onFailure: "block" }],
+        },
+      ],
+    },
+  });
+});
+
+test("the managed command starts the wrapper in privileged mode from a Nix store path", () => {
+  assert.equal(settingsCommand, "/bin/bash -p @memPreToolUseScript@");
+  assert.match(builtManagedSettings.hooks.PreToolUse[0].hooks[0].command, /^\/bin\/bash -p \/nix\/store\/[0-9a-z]{32}-mem-pre-tool-use\.sh$/);
 });
 
 test("without -p the same BASH_ENV banner would corrupt the output, so the next tests have teeth", () => {

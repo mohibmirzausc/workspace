@@ -316,6 +316,13 @@ in
     };
   };
 
+  system.activationScripts.extraActivation.text = let
+    managedSettings = pkgs.callPackage ./programs/claude/managed-settings.nix { };
+  in ''
+    install -d -m 0755 -o root -g wheel "/Library/Application Support/ClaudeCode"
+    install -m 0644 -o root -g wheel ${managedSettings} "/Library/Application Support/ClaudeCode/managed-settings.json"
+  '';
+
   # Apply protected accessibility defaults (best-effort, may fail without Full Disk Access)
   system.activationScripts.postActivation.text = ''
     defaults write com.apple.universalaccess closeViewScrollWheelToggle -bool true 2>/dev/null || true
