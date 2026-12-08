@@ -9,6 +9,7 @@ const CLAUDE_CODE_NOTES = `## Claude Code notes
 You run inside Claude Code, not Pi. Tool names in the instructions above map to Claude Code tools: read is Read, bash is Bash, edit is Edit, write is Write. For grep, find and ls use the Grep or Glob tool if you have it. Only if Bash is available and Grep or Glob is missing, use rg, find and ls in Bash.
 contact_supervisor does not exist: put open questions in your final report.
 mem_log and mem_ask: use the \`mem log\` and \`mem ask\` CLI in Bash if available.
+Each Bash call already runs \`mem\` under your own memory session (a hook sets MEM_AGENT and MEM_SESSION for every call): don't run \`mem new-session\` and don't export MEM_AGENT or MEM_SESSION.
 watchdog_diff does not exist: if your task contains no diff, say so in your report and review what you can read.
 The \`reviewer\` type has no Bash and never runs commands: it uses Read, the diff and the files given in its task, and says in its report what it could not inspect.
 The \`probe-reviewer\` type has only Bash: every Bash command runs inside the nono sandbox in a scratch folder, and its other tools are denied. The \`mem\` CLI is denied inside the sandbox, so put findings in the final report.
