@@ -55,6 +55,30 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Read|Bash|Grep|Glob)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude post-tool-use || exit 1",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^(Read|Bash|Grep|Glob)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v mem >/dev/null 2>&1 || exit 0; mem hook claude post-tool-use || exit 1",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "SubagentStart": [
       {
         "matcher": "scout|worker|reviewer|delegate|probe-reviewer",
