@@ -59,6 +59,7 @@ test("the header is stripped", () => {
 test("the Claude Code notes block follows the body", () => {
   const text = context(subagentStartOutput(input("scout"), fakeHome()));
   assert.ok(text.includes("## Claude Code notes"));
+  assert.ok(text.includes("don't run `mem new-session`"));
   assert.ok(text.includes("contact_supervisor does not exist"));
   assert.ok(text.includes("watchdog_diff does not exist"));
   assert.ok(text.includes("Only if Bash is available and Grep or Glob is missing, use rg, find and ls in Bash"));
