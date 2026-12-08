@@ -50,7 +50,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/secret-files.ts\""
+            "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/secret-files.ts\"",
+            "timeout": 10
           }
         ]
       },

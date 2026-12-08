@@ -135,6 +135,17 @@ test("a missing checkout fails open", async () => {
   await assert.rejects(secretFiles(call("Read", { file_path: ".env" }), { PI_CODING_AGENT_DIR: agentDir }, join(root, "no-such-checkout")), /Cannot find module/);
 });
 
+test("a malformed global config fails open instead of using the defaults", async () => {
+  const file = join(agentDir, "extensions", "guardrails.json");
+  mkdirSync(join(agentDir, "extensions"), { recursive: true });
+  writeFileSync(file, '{"policies": {"rules": [');
+  try {
+    await assert.rejects(secretFiles(call("Read", { file_path: ".env" }), { PI_CODING_AGENT_DIR: agentDir }), SyntaxError);
+  } finally {
+    writeFileSync(file, "{}");
+  }
+});
+
 test("a missing cwd in the hook input falls back to the process cwd", () => {
   const result = run(JSON.stringify({ tool_name: "Read", tool_input: { file_path: ".env" } }));
   assert.deepEqual([result.status, result.stdout, result.stderr], [0, "", ""]);

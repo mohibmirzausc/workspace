@@ -99,12 +99,15 @@ function localConfigPath(cwd: string): string | null {
 
 function readRawConfig(path: string | null): RawConfig | null {
   if (!path) return null;
+  let text: string;
   try {
-    const { $schema: _schema, ...rest } = JSON.parse(readFileSync(path, "utf8"));
-    return rest;
-  } catch {
-    return null;
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
+  const { $schema: _schema, ...rest } = JSON.parse(text);
+  return rest;
 }
 
 function deepMerge(target: Record<string, any>, source: Record<string, any>) {
@@ -213,8 +216,7 @@ export async function runHook(guardrailsDir?: string) {
     process.stdout.write(`${output}\n`, () => process.exit(0));
   } catch (error) {
     const message = String(error instanceof Error ? error.message : error).replace(/\s+/g, " ").trim();
-    process.stderr.write(`secret-files: skipped, access allowed (${message})\n`);
-    process.exit(1);
+    process.stderr.write(`secret-files: skipped, access allowed (${message})\n`, () => process.exit(1));
   }
 }
 
