@@ -46,6 +46,15 @@
         ]
       },
       {
+        "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/src/workspace/programs/claude/hooks/secret-files.ts\""
+          }
+        ]
+      },
+      {
         "matcher": "Bash",
         "hooks": [
           {

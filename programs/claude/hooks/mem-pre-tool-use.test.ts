@@ -746,7 +746,7 @@ function runSettingsCommand(stdin: string, fakeMem: string, startupEnv: Record<s
 test("the user settings no longer carry the probe wrapper entry", () => {
   const commands = userSettings.hooks.PreToolUse.flatMap((entry) => entry.hooks.map((hook) => hook.command));
   assert.deepEqual(commands.filter((command) => command.includes("mem-pre-tool-use")), []);
-  assert.equal(commands.length, 3);
+  assert.equal(commands.length, 5);
 });
 
 test("the managed settings parse and hold only the probe wrapper PreToolUse entry", () => {
