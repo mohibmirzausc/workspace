@@ -55,7 +55,7 @@ def main(seed_path, live_path):
 
     arrangements = live.get("routing", {}).get("arrangements")
     if arrangements and "arrangements" not in seed.get("routing", {}):
-        seed["routing"]["arrangements"] = arrangements
+        seed.setdefault("routing", tomlkit.table())["arrangements"] = arrangements
 
     sys.stdout.write(tomlkit.dumps(seed))
 
