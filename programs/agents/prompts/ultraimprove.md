@@ -1,4 +1,8 @@
-Come up with your very best ideas for improving {{CONTEXT}}.
+---
+description: Brainstorm 30 improvement ideas, vet them, and implement the best
+argument-hint: "[what to improve]"
+---
+Come up with your very best ideas for improving $ARGUMENTS.
 
 First generate a list of 30 ideas (brief one-liner for each).
 
@@ -10,7 +14,7 @@ Use ultrathink.
 
 ---
 
-**CONTEXT defaults to "this project" if not specified.**
+If nothing follows "improving" in the first sentence, improve this project.
 
 Usage examples:
 - `/ultraimprove` - improves the current project

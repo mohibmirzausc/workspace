@@ -239,7 +239,7 @@ directly. Both are now clear (2026-09-23):
 | File | Was | Now |
 |---|---|---|
 | `skills/interrupt/SKILL.md` | `mcp__shortcut__*` + `mcp__plugin_slack_slack__*` | **deleted** — obsolete |
-| `prompts/review-pr` | `mcp__shortcut__stories-get-by-id` | `sc story <id>` |
+| `prompts/review-pr.md` | `mcp__shortcut__stories-get-by-id` | `sc story <id>` |
 
 `interrupt` turned out to be broken before any of this work: its hardcoded
 IDs did not exist in the workspace its own token reaches. Checked against
