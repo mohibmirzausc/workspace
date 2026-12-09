@@ -2,10 +2,15 @@
 
 Usage: keep-workspace-state.py SEED LIVE  (merged TOML on stdout)
 
-The seed wins for everything except one key on the pool workspaces (2-11):
-`displayName` (the bar label, e.g. "F1 dotfiles"). The triage skill manages it
-at runtime, and a rebuild that re-installs the seed must not wipe it. Workspace 1 is the user's hand-set workspace, so it always comes
+The seed wins for everything except two things. The first is one key on the pool
+workspaces (2-11): `displayName` (the bar label, e.g. "F1 dotfiles"). The triage
+skill manages it at runtime, and a rebuild that re-installs the seed must not
+wipe it. Workspace 1 is the user's hand-set workspace, so it always comes
 from the seed, as do workspaces the live file does not know about.
+
+The second is `[[routing.arrangements]]`: the seed carries none, because each
+holds this machine's monitor display UUIDs, so the live file's are kept when the
+seed has none. A seed that does carry arrangements wins.
 
 A live workspace with no displayName keeps the seed's default, if the seed
 has one (e.g. "F1" for workspace 6 once the seed sets key labels),
@@ -47,6 +52,10 @@ def main(seed_path, live_path):
             # clean exit here would skip the plain-seed fallback.
             if isinstance(value, str):
                 ws[key] = value
+
+    arrangements = live.get("routing", {}).get("arrangements")
+    if arrangements and "arrangements" not in seed.get("routing", {}):
+        seed.setdefault("routing", tomlkit.table())["arrangements"] = arrangements
 
     sys.stdout.write(tomlkit.dumps(seed))
 

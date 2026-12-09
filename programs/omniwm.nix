@@ -41,7 +41,7 @@
 # row is skipped and all eleven land on the external.
 #
 # The settings live in ./omniwm/settings.toml rather than as a Nix attrset
-# because OmniWM owns this file's schema (schemaVersion = 3) and writes ~1000
+# because OmniWM owns this file's schema (schemaVersion = 4) and writes ~1000
 # lines of it, including one [[hotkeys]] block per bindable command (188 of
 # them, 67 bound). Round-tripping that through Nix buys nothing and would drift
 # from upstream's key ids on every release, so the TOML is tracked verbatim.
@@ -69,9 +69,11 @@
 # is what triggers the re-copy on the next rebuild -- EXCEPT for the
 # displayName of workspaces 2-11 (carve-out below). When copying the live file
 # back, drop the changes to that key first: they are triage's runtime labels
-# ("F1 dotfiles"), not config.
+# ("F1 dotfiles"), not config. Also drop every [[routing.arrangements]] block:
+# they hold this machine's monitor display UUIDs.
 #
-# The file is tracked in FULL, including the sections that look machine-written.
+# The file is tracked in full, except [[routing.arrangements]], including the
+# sections that look machine-written.
 # Do not be tempted to "clean up" the array-of-table sections:
 #
 #   [[workspaces]]  Looks like runtime state (UUID `id` per entry) but carries
@@ -93,7 +95,8 @@
 # In short: OmniWM mixes config and derived state in one file with no marker
 # distinguishing them, so the safe default is to track everything verbatim.
 #
-# One carve-out: the displayName of workspaces 2-11 is runtime state owned by
+# Besides [[routing.arrangements]], carried over the same way, the displayName
+# of workspaces 2-11 is runtime state owned by
 # the triage skill (project labels like "F1 dotfiles"). When the seed is
 # re-installed, it is carried over from the live file instead of reset, so a
 # rebuild never undoes a triage run. To change it, edit the live file or re-run
