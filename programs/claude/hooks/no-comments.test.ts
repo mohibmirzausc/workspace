@@ -286,3 +286,111 @@ test("replace_all on a CRLF file with a clean multi-line replacement is allowed"
   const file_path = fixture("crlf-clean.ts", "f(1);\r\ng(2);\r\nf(1);\r\ng(2);\r\n");
   assert.equal(claudeNoComments(call("Edit", { file_path, old_string: "f(1);\ng(2);", new_string: "f(1);\nh(3);", replace_all: true }), {}), null);
 });
+
+const notebook = (name: string, cells: Record<string, unknown>[], metadata: Record<string, unknown> = { kernelspec: { language: "python" } }) =>
+  fixture(name, JSON.stringify({ cells, metadata, nbformat: 4, nbformat_minor: 5 }));
+
+const codeCell = (id: string, source: string | string[]) => ({ id, cell_type: "code", metadata: {}, outputs: [], execution_count: null, source });
+const markdownCell = (id: string, source: string) => ({ id, cell_type: "markdown", metadata: {}, source });
+
+const notebookCall = (input: Record<string, unknown>) => call("NotebookEdit", input);
+
+test("NotebookEdit replacing a code cell with a comment is denied with Pi's reason naming the notebook", () => {
+  const notebook_path = notebook("deny.ipynb", [codeCell("a1", "x = 0")]);
+  const out = claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: "# LIVE285\nx = 1", cell_type: "code", edit_mode: "replace" }), {});
+  const reason = denial(out!).permissionDecisionReason;
+  assert.equal(denial(out!).permissionDecision, "deny");
+  assert.ok(reason.startsWith(`no-comments: this change adds 1 comment line to ${notebook_path} (code cell):`), reason);
+  assert.match(reason, /# LIVE285/);
+  assert.equal(reason.includes("notebook-cell"), false);
+});
+
+test("NotebookEdit inserting a code cell with a comment is denied", () => {
+  const notebook_path = notebook("insert-deny.ipynb", [codeCell("a1", "x = 0")]);
+  const out = claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: "y = 1  # why", cell_type: "code", edit_mode: "insert" }), {});
+  assert.match(denial(out!).permissionDecisionReason, /# why/);
+});
+
+test("NotebookEdit with a code cell without comments is allowed", () => {
+  const notebook_path = notebook("clean.ipynb", [codeCell("a1", "x = 0")]);
+  const run = runEntry(notebookCall({ notebook_path, cell_id: "a1", new_source: "x = 2", cell_type: "code", edit_mode: "replace" }));
+  assert.deepEqual([run.status, run.stdout, run.stderr], [0, "", ""]);
+});
+
+test("NotebookEdit into a markdown cell with a # heading is allowed", () => {
+  const notebook_path = notebook("markdown.ipynb", [markdownCell("m1", "text")]);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "m1", new_source: "# Title\nprose", cell_type: "markdown", edit_mode: "replace" }), {}), null);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "m1", new_source: "# Title", edit_mode: "replace" }), {}), null);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, new_source: "# Title", cell_type: "markdown", edit_mode: "insert" }), {}), null);
+});
+
+test("NotebookEdit delete is allowed", () => {
+  const notebook_path = notebook("delete.ipynb", [codeCell("a1", "# old\nx = 0")]);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: "# nope", edit_mode: "delete" }), {}), null);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", edit_mode: "delete" }), {}), null);
+});
+
+test("NotebookEdit without cell_type judges the type of the cell it replaces, found by id or by cell-N index", () => {
+  const notebook_path = notebook("lookup.ipynb", [markdownCell("m1", "text"), codeCell("c1", "x = 0")]);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "m1", new_source: "# Title" }), {}), null);
+  assert.match(denial(claudeNoComments(notebookCall({ notebook_path, cell_id: "c1", new_source: "# c" }), {})!).permissionDecisionReason, /# c/);
+  assert.match(denial(claudeNoComments(notebookCall({ notebook_path, cell_id: "cell-1", new_source: "# c" }), {})!).permissionDecisionReason, /# c/);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "cell-0", new_source: "# Title" }), {}), null);
+});
+
+test("NotebookEdit keeps comments the replaced cell already had, as Edit does in a file", () => {
+  const notebook_path = notebook("keep.ipynb", [codeCell("a1", ["# old\n", "x = 0"])]);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: "# old\nx = 1", cell_type: "code" }), {}), null);
+  assert.match(denial(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: "# old\n# new\nx = 1", cell_type: "code" }), {})!).permissionDecisionReason, /adds 1 comment line/);
+});
+
+test("NotebookEdit judges the code by the kernel language: python, language_info fallback, default python", () => {
+  const javascript = notebook("js.ipynb", [codeCell("a1", "")], { kernelspec: { language: "javascript" } });
+  assert.notEqual(claudeNoComments(notebookCall({ notebook_path: javascript, cell_id: "a1", new_source: "const a = 1; // c", cell_type: "code" }), {}), null);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path: javascript, cell_id: "a1", new_source: "a = 1 # not a js comment", cell_type: "code" }), {}), null);
+  const info = notebook("info.ipynb", [codeCell("a1", "")], { language_info: { name: "R" } });
+  assert.notEqual(claudeNoComments(notebookCall({ notebook_path: info, cell_id: "a1", new_source: "x <- 1 # c", cell_type: "code" }), {}), null);
+  const bare = notebook("bare.ipynb", [codeCell("a1", "")], {});
+  assert.notEqual(claudeNoComments(notebookCall({ notebook_path: bare, cell_id: "a1", new_source: "x = 1 # c", cell_type: "code" }), {}), null);
+  const unknown = notebook("unknown.ipynb", [codeCell("a1", "")], { kernelspec: { language: "julia" } });
+  assert.equal(claudeNoComments(notebookCall({ notebook_path: unknown, cell_id: "a1", new_source: "x = 1 # c", cell_type: "code" }), {}), null);
+});
+
+test("NotebookEdit treats a tool-directive line as decide() does in a file, and a shebang-like line in a cell as code", () => {
+  const notebook_path = notebook("directive.ipynb", [codeCell("a1", "")]);
+  const source = "import os  # type: ignore\nx = 1  # noqa\n";
+  assert.equal(decide("write", { path: join(dir, "directive.py"), content: source }, dir), undefined);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: source, cell_type: "code" }), {}), null);
+  const shebang = "#!/usr/bin/env python\nx = 1\n";
+  assert.equal(
+    claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: shebang, cell_type: "code" }), {}) === null,
+    decide("write", { path: join(dir, "shebang.py"), content: shebang }, dir) === undefined,
+  );
+});
+
+test("NotebookEdit fails open on bad input, a missing or invalid notebook, and an unreadable cell id", () => {
+  const good = notebook("good.ipynb", [codeCell("a1", "x = 0")]);
+  const invalid = fixture("invalid.ipynb", "{not json");
+  const inputs: Record<string, unknown>[] = [
+    {},
+    { notebook_path: 3, new_source: "# c", cell_type: "code" },
+    { notebook_path: good, new_source: 3, cell_type: "code" },
+    { notebook_path: good, new_source: ["# c"], cell_type: "code" },
+    { notebook_path: join(dir, "missing.ipynb"), new_source: "# c", cell_type: "code" },
+    { notebook_path: invalid, new_source: "# c", cell_type: "code" },
+    { notebook_path: good, cell_id: "nope", new_source: "# c" },
+    { notebook_path: good, cell_id: 7, new_source: "# c" },
+    { notebook_path: good, cell_id: "a1", new_source: "# c", cell_type: "raw" },
+    { notebook_path: good, cell_id: "a1", new_source: "# c", cell_type: "code", edit_mode: "bogus" },
+  ];
+  for (const input of inputs) {
+    const run = runEntry(notebookCall(input));
+    assert.deepEqual([JSON.stringify(input), run.status, run.stdout], [JSON.stringify(input), 0, ""]);
+  }
+});
+
+test("NotebookEdit comment check follows CLAUDE_NO_COMMENTS=0", () => {
+  const notebook_path = notebook("off.ipynb", [codeCell("a1", "x = 0")]);
+  const run = runEntry(notebookCall({ notebook_path, cell_id: "a1", new_source: "# c", cell_type: "code" }), { CLAUDE_NO_COMMENTS: "0" });
+  assert.deepEqual([run.status, run.stdout], [0, ""]);
+});

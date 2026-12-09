@@ -73,9 +73,12 @@ done
 Drop it in `skills/<name>/SKILL.md` or `prompts/<name>.md`, then run
 `homeswitch`. Both harnesses pick it up — no per-harness step.
 
-Prompts may use `{{PLACEHOLDER}}` variables; this is Pi's prompt-template
-syntax and several existing prompts (`teach.md`, `ultraimprove.md`) already
-use it.
+Prompts take their arguments through `$ARGUMENTS`, which both harnesses
+replace with everything typed after the command (`teach.md` and
+`ultraimprove.md` use it). Neither harness replaces `{{PLACEHOLDER}}`, so do not
+use it. Positional arguments differ (`$1` in Pi, `$0` in Claude), so use
+`$ARGUMENTS` for a single argument. A prompt must end in `.md` to be listed in
+either harness. Claude runs an inline !`command` in a prompt; Pi does not.
 
 ## Caveat: content written for one harness
 
@@ -91,7 +94,7 @@ extensions.
 orchestrating Claude's `TeammateTool`/`Task` system, so under Pi it was not
 merely useless but actively misleading.
 
-`prompts/review-pr` still has one such line — it asks for a `pr-deep-review`
+`prompts/review-pr.md` still has one such line — it asks for a `pr-deep-review`
 sub-agent via the Task tool. The rest of it is harness-neutral, so it is kept
 as-is; under Pi the model should review serially instead of fanning out.
 
@@ -103,7 +106,7 @@ as callable names in the prompt at all. A hardcoded `mcp__*` call will not
 resolve.
 
 As of 2026-09-23 there are **none left** in this directory: `skills/interrupt`
-was deleted as obsolete, and `prompts/review-pr` now fetches stories with the
+was deleted as obsolete, and `prompts/review-pr.md` now fetches stories with the
 `sc` CLI instead of `mcp__shortcut__stories-get-by-id`. Everything here runs
 under both harnesses.
 

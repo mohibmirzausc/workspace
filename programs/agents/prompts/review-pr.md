@@ -3,31 +3,28 @@ name: review-pr
 description: Review a pull request with structured triage, deep analysis, and comment drafting. Use when reviewing PRs.
 disable-model-invocation: true
 allowed-tools: Bash(gh *), Read, Grep, Glob, Task
-argument-hint: [pr-number]
+argument-hint: "[pr-number]"
 ---
 
 ## PR Context
 
 **PR metadata:**
-!`gh pr view $0 --json title,body,author,baseRefName,headRefName,additions,deletions,changedFiles,labels,comments,reviewRequests,url 2>/dev/null || echo "ERROR: Could not fetch PR $0. Make sure you passed a valid PR number."`
+!`gh pr view $ARGUMENTS --json title,body,author,baseRefName,headRefName,additions,deletions,changedFiles,labels,comments,reviewRequests,url 2>/dev/null || echo "ERROR: Could not fetch PR $ARGUMENTS. Make sure you passed a valid PR number."`
 
 **Files changed:**
-!`gh pr diff $0 --name-only 2>/dev/null`
+!`gh pr diff $ARGUMENTS --name-only 2>/dev/null`
 
 **Existing review comments (threaded):**
-!`gh api repos/{owner}/{repo}/pulls/$0/comments --jq '.[] | if .in_reply_to_id then "  ↳ \(.user.login) replied: \(.body[0:200])" else "\n[\(.path):\(.line // .original_line)] (id:\(.id)) \(.user.login): \(.body[0:200])" end' 2>/dev/null || echo "No inline comments yet"`
+!`gh api repos/{owner}/{repo}/pulls/$ARGUMENTS/comments --jq '.[] | if .in_reply_to_id then "  ↳ \(.user.login) replied: \(.body[0:200])" else "\n[\(.path):\(.line // .original_line)] (id:\(.id)) \(.user.login): \(.body[0:200])" end' 2>/dev/null || echo "No inline comments yet"`
 
 **Full diff:**
-!`gh pr diff $0 2>/dev/null`
+!`gh pr diff $ARGUMENTS 2>/dev/null`
 
 ---
 
 ## Your Role
 
 You are conducting a PR review alongside a human reviewer. You handle the cognitive load — reading the diff, cross-referencing modules, spotting patterns. The human handles tone, priorities, and the final decision.
-
-Before doing anything, read the review principles:
-- Read `.claude/skills/review-pr/review-principles.md` for review philosophy
 
 ---
 
@@ -142,31 +139,31 @@ Prefer **inline comments** when the finding is about a specific piece of code �
 
 **Inline comments** (on specific lines):
 ```bash
-gh api repos/{owner}/{repo}/pulls/$0/comments \
+gh api repos/{owner}/{repo}/pulls/$ARGUMENTS/comments \
   --field body="<comment>" \
   --field path="<file>" \
-  --field commit_id="$(gh pr view $0 --json headRefOid --jq .headRefOid)" \
+  --field commit_id="$(gh pr view $ARGUMENTS --json headRefOid --jq .headRefOid)" \
   --field line=<line_number> \
   --field side="RIGHT"
 ```
 
 **Reply to an existing comment thread** (use the comment ID from Phase 1's existing comments):
 ```bash
-gh api repos/{owner}/{repo}/pulls/$0/comments \
+gh api repos/{owner}/{repo}/pulls/$ARGUMENTS/comments \
   --field body="<reply>" \
   --field in_reply_to=<comment_id>
 ```
 
 **General PR comment:**
 ```bash
-gh pr comment $0 --body "<comment>"
+gh pr comment $ARGUMENTS --body "<comment>"
 ```
 
 **Overall review submission** (only when human explicitly asks):
 ```bash
-gh pr review $0 --comment --body "<summary>"
-gh pr review $0 --approve --body "<summary>"
-gh pr review $0 --request-changes --body "<summary>"
+gh pr review $ARGUMENTS --comment --body "<summary>"
+gh pr review $ARGUMENTS --approve --body "<summary>"
+gh pr review $ARGUMENTS --request-changes --body "<summary>"
 ```
 
 IMPORTANT: Never approve or request changes without the human explicitly telling you to. The human clicks the final button.
@@ -178,9 +175,7 @@ After posting comments, show the full PR URL (from the metadata fetched in Phase
 
 ## Wrapping Up
 
-After the review is complete, briefly note:
-
-> "This review was conducted with `/review-pr` — a skill defined in `.claude/skills/review-pr/`. The review principles, triage structure, and deep review behavior are all configurable there. If something about this review could be better, that's the place to change it."
+After the review is complete, tell the human which findings were posted and which were skipped.
 
 ---
 
