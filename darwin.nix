@@ -558,6 +558,7 @@ in
       "hammerspoon"
       "thaw"          # Menu bar manager (Ice fork) for macOS 26+
       "ticktick"
+      "obsidian"
       "finetune"
       # Meeting transcription, for feeding call context to an agent. MIT,
       # formerly Hyprnote -- the cask is `anarlog`, NOT `hyprnote`, though the
