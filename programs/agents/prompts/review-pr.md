@@ -12,13 +12,13 @@ argument-hint: "[pr-number]"
 !`gh pr view $ARGUMENTS --json title,body,author,baseRefName,headRefName,additions,deletions,changedFiles,labels,comments,reviewRequests,url 2>/dev/null || echo "ERROR: Could not fetch PR $ARGUMENTS. Make sure you passed a valid PR number."`
 
 **Files changed:**
-!`gh pr diff $ARGUMENTS --name-only 2>/dev/null`
+!`gh pr diff $ARGUMENTS --name-only 2>/dev/null || echo "ERROR: Could not fetch the changed files for PR $ARGUMENTS."`
 
 **Existing review comments (threaded):**
 !`gh api repos/{owner}/{repo}/pulls/$ARGUMENTS/comments --jq '.[] | if .in_reply_to_id then "  ↳ \(.user.login) replied: \(.body[0:200])" else "\n[\(.path):\(.line // .original_line)] (id:\(.id)) \(.user.login): \(.body[0:200])" end' 2>/dev/null || echo "No inline comments yet"`
 
 **Full diff:**
-!`gh pr diff $ARGUMENTS 2>/dev/null`
+!`gh pr diff $ARGUMENTS 2>/dev/null || echo "ERROR: Could not fetch the diff for PR $ARGUMENTS."`
 
 ---
 
@@ -99,7 +99,7 @@ Based on the human's direction, conduct deep review of the specified areas.
 
 ### How to conduct deep review:
 
-**Use the `pr-deep-review` sub-agent** via the Task tool for each focus area. This keeps the detailed analysis in a separate context and lets you fan out in parallel for independent areas.
+**Use the `pr-deep-review` sub-agent** via the Task tool for each focus area, if such an agent is available. This keeps the detailed analysis in a separate context and lets you fan out in parallel for independent areas. If no such agent is available, review the focus areas directly yourself, one at a time, then synthesize the same way.
 
 When delegating to the sub-agent, provide:
 - The specific files and line ranges to review

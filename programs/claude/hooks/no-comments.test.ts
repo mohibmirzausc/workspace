@@ -394,3 +394,38 @@ test("NotebookEdit comment check follows CLAUDE_NO_COMMENTS=0", () => {
   const run = runEntry(notebookCall({ notebook_path, cell_id: "a1", new_source: "# c", cell_type: "code" }), { CLAUDE_NO_COMMENTS: "0" });
   assert.deepEqual([run.status, run.stdout], [0, ""]);
 });
+
+test("NotebookEdit judges a %%bash cell as shell on the body after the magic line", () => {
+  const notebook_path = notebook("magic-bash.ipynb", [codeCell("a1", "x = 0")]);
+  const allowed = '%%bash\ntrimmed=${path#prefix/}\necho "$trimmed"\n';
+  assert.equal(decide("write", { path: join(dir, "allowed.sh"), content: 'trimmed=${path#prefix/}\necho "$trimmed"\n' }, dir) === undefined, true);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: allowed, cell_type: "code" }), {}), null);
+  const out = claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: "%%bash\n# note\nls\n", cell_type: "code" }), {});
+  assert.match(denial(out!).permissionDecisionReason, /# note/);
+  for (const first of ["%%sh", "%%script bash", "%%script sh --bg"]) {
+    assert.notEqual(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: `${first}\n# note\nls\n`, cell_type: "code" }), {}), null, first);
+  }
+});
+
+test("NotebookEdit gives no decision for a cell starting with any other %% magic", () => {
+  const notebook_path = notebook("magic-other.ipynb", [codeCell("a1", "x = 0")]);
+  for (const first of ["%%markdown", "%%html", "%%latex", "%%writefile out.txt", "%%javascript", "%%bashful"]) {
+    assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "a1", new_source: `${first}\n# Results\n`, cell_type: "code" }), {}), null, first);
+  }
+});
+
+test("NotebookEdit uses the old cell as baseline only when it was a code cell", () => {
+  const notebook_path = notebook("baseline.ipynb", [markdownCell("m1", "# Results"), codeCell("c1", "# Results\nx = 0")]);
+  const toCode = claudeNoComments(notebookCall({ notebook_path, cell_id: "m1", new_source: "# Results", cell_type: "code" }), {});
+  assert.match(denial(toCode!).permissionDecisionReason, /# Results/);
+  assert.equal(claudeNoComments(notebookCall({ notebook_path, cell_id: "c1", new_source: "# Results\nx = 1", cell_type: "code" }), {}), null);
+});
+
+test("NotebookEdit gives no decision when the replace target cannot be resolved, even with an explicit cell_type", () => {
+  const notebook_path = notebook("unresolved.ipynb", [codeCell("a1", "x = 0")]);
+  for (const cell_id of ["nope", "cell-9", 7, undefined]) {
+    const run = runEntry(notebookCall({ notebook_path, cell_id, new_source: "# c", cell_type: "code", edit_mode: "replace" }));
+    assert.deepEqual([String(cell_id), run.status, run.stdout], [String(cell_id), 0, ""]);
+  }
+  assert.notEqual(claudeNoComments(notebookCall({ notebook_path, cell_id: "nope", new_source: "# c", cell_type: "code", edit_mode: "insert" }), {}), null);
+});

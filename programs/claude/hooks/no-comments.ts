@@ -71,6 +71,16 @@ function currentCell(cells: any[], cellId: unknown): any {
   return index ? cells[Number(index[1])] : undefined;
 }
 
+type CellText = { extension: string; body: string };
+
+function cellText(source: string, kernelExtension: string): CellText | undefined {
+  if (!source.startsWith("%%")) return { extension: kernelExtension, body: source };
+  const newline = source.indexOf("\n");
+  const firstLine = newline === -1 ? source : source.slice(0, newline);
+  if (!/^%%(sh|bash|script\s+(ba)?sh)(\s|$)/.test(firstLine)) return undefined;
+  return { extension: ".sh", body: newline === -1 ? "" : source.slice(newline + 1) };
+}
+
 export function notebookNoComments(input: Record<string, any>, cwd: string): string | null {
   const mode = input.edit_mode ?? "replace";
   if (mode !== "replace" && mode !== "insert") return null;
@@ -86,18 +96,24 @@ export function notebookNoComments(input: Record<string, any>, cwd: string): str
   }
   const cells: any[] = Array.isArray(notebook?.cells) ? notebook.cells : [];
   const current = mode === "replace" ? currentCell(cells, input.cell_id) : undefined;
+  if (mode === "replace" && current === undefined) return null;
   const cellType = input.cell_type ?? current?.cell_type;
   if (cellType !== "code") return null;
   const language = String(notebook?.metadata?.kernelspec?.language ?? notebook?.metadata?.language_info?.name ?? "python").toLowerCase();
-  const extension = NOTEBOOK_EXTENSIONS[language];
-  if (!extension) return null;
-  const before = mode === "replace" ? cellSource(current) ?? "" : "";
+  const kernelExtension = NOTEBOOK_EXTENSIONS[language];
+  if (!kernelExtension) return null;
+  const after = cellText(input.new_source, kernelExtension);
+  if (!after) return null;
+  const oldSource = current?.cell_type === "code" ? cellSource(current) : undefined;
+  const old = oldSource === undefined ? undefined : cellText(oldSource, kernelExtension);
+  const before = old?.extension === after.extension ? old.body : "";
+  const extension = after.extension;
   const scratch = mkdtempSync(join(tmpdir(), "claude-no-comments-cell-"));
   try {
     const cellName = `notebook-cell${extension}`;
     const cellPath = join(scratch, cellName);
     writeFileSync(cellPath, before);
-    const verdict = decide("write", { path: cellPath, content: input.new_source }, scratch, resolveLiteral);
+    const verdict = decide("write", { path: cellPath, content: after.body }, scratch, resolveLiteral);
     return verdict ? verdict.reason.split(cellName).join(`${notebookPath} (code cell)`) : null;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
