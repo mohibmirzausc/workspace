@@ -1,6 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { readFileSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import { MAX_BYTES, decide, readExisting } from "../../pi/extensions/no-comments.ts";
 
 type ClaudeEdit = { old_string: string; new_string: string; replace_all?: boolean };
@@ -54,88 +53,17 @@ export function piCallFor(toolName: string, input: Record<string, any>, cwd: str
   return undefined;
 }
 
-const NOTEBOOK_EXTENSIONS: Record<string, string> = {
-  python: ".py", python3: ".py", r: ".r", javascript: ".js", typescript: ".ts", bash: ".sh", sh: ".sh", zsh: ".zsh",
-  ruby: ".rb", perl: ".pl", scala: ".scala", java: ".java", kotlin: ".kt", swift: ".swift", go: ".go", rust: ".rs",
-  c: ".c", "c++": ".cpp", cpp: ".cpp", "c#": ".cs", csharp: ".cs", sql: ".sql", lua: ".lua", haskell: ".hs", groovy: ".groovy",
-};
-
-const cellSource = (cell: any): string | undefined =>
-  typeof cell?.source === "string" ? cell.source : Array.isArray(cell?.source) ? cell.source.join("") : undefined;
-
-function currentCell(cells: any[], cellId: unknown): any {
-  if (typeof cellId !== "string") return undefined;
-  const byId = cells.find((c) => c?.id === cellId);
-  if (byId) return byId;
-  const index = /^cell-(\d+)$/.exec(cellId);
-  return index ? cells[Number(index[1])] : undefined;
-}
-
-type CellText = { extension: string; body: string };
-
-function cellText(source: string, kernelExtension: string): CellText | undefined {
-  if (!source.startsWith("%%")) return { extension: kernelExtension, body: source };
-  const newline = source.indexOf("\n");
-  const firstLine = newline === -1 ? source : source.slice(0, newline);
-  if (!/^%%(sh|bash|script\s+(ba)?sh)(\s|$)/.test(firstLine)) return undefined;
-  return { extension: ".sh", body: newline === -1 ? "" : source.slice(newline + 1) };
-}
-
-export function notebookNoComments(input: Record<string, any>, cwd: string): string | null {
-  const mode = input.edit_mode ?? "replace";
-  if (mode !== "replace" && mode !== "insert") return null;
-  if (typeof input.notebook_path !== "string" || input.notebook_path === "" || typeof input.new_source !== "string") return null;
-  const notebookPath = resolveLiteral(input.notebook_path, cwd);
-  const raw = readExisting(notebookPath);
-  if (!raw) return null;
-  let notebook: any;
-  try {
-    notebook = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  const cells: any[] = Array.isArray(notebook?.cells) ? notebook.cells : [];
-  const current = mode === "replace" ? currentCell(cells, input.cell_id) : undefined;
-  if (mode === "replace" && current === undefined) return null;
-  const cellType = input.cell_type ?? current?.cell_type;
-  if (cellType !== "code") return null;
-  const language = String(notebook?.metadata?.kernelspec?.language ?? notebook?.metadata?.language_info?.name ?? "python").toLowerCase();
-  const kernelExtension = NOTEBOOK_EXTENSIONS[language];
-  if (!kernelExtension) return null;
-  const after = cellText(input.new_source, kernelExtension);
-  if (!after) return null;
-  const oldSource = current?.cell_type === "code" ? cellSource(current) : undefined;
-  const old = oldSource === undefined ? undefined : cellText(oldSource, kernelExtension);
-  const before = old?.extension === after.extension ? old.body : "";
-  const extension = after.extension;
-  const scratch = mkdtempSync(join(tmpdir(), "claude-no-comments-cell-"));
-  try {
-    const cellName = `notebook-cell${extension}`;
-    const cellPath = join(scratch, cellName);
-    writeFileSync(cellPath, before);
-    const verdict = decide("write", { path: cellPath, content: after.body }, scratch, resolveLiteral);
-    return verdict ? verdict.reason.split(cellName).join(`${notebookPath} (code cell)`) : null;
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-}
-
-const denyOutput = (reason: string) =>
-  JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } });
-
 export function claudeNoComments(stdin: string, env: NodeJS.ProcessEnv): string | null {
   if (env.CLAUDE_NO_COMMENTS === "0") return null;
   const payload = JSON.parse(stdin);
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
-  if (payload.tool_name === "NotebookEdit") {
-    const reason = notebookNoComments(payload.tool_input ?? {}, cwd);
-    return reason === null ? null : denyOutput(reason);
-  }
   const call = piCallFor(payload.tool_name, payload.tool_input ?? {}, cwd);
   if (!call) return null;
   const verdict = decide(call.tool, call.input, cwd, resolveLiteral);
   if (!verdict) return null;
-  return denyOutput(verdict.reason);
+  return JSON.stringify({
+    hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: verdict.reason },
+  });
 }
 
 if (import.meta.main) {
