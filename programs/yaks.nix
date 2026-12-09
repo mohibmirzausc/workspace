@@ -33,6 +33,10 @@ rustPlatform.buildRustPackage rec {
     apple-sdk_15
   ];
 
+  preBuild = ''
+    export LIBGIT2_NO_VENDOR=0
+  '';
+
   doCheck = false;
 
   meta = {
