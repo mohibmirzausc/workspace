@@ -20,7 +20,14 @@ let
     + lib.concatStringsSep "\n" texts;
 
   claudeUserSettings = lib.importJSON ./programs/claude/settings.json;
-  claudeProbeHookEntry = builtins.head (lib.importJSON ./programs/claude/managed-settings.json).hooks.PreToolUse;
+  claudeGuardsStore = import ./programs/claude/guards-store.nix { inherit lib; };
+  claudeManagedEntries = (lib.importJSON ./programs/claude/managed-settings.json).hooks.PreToolUse;
+  claudeProbeHookEntry = builtins.head claudeManagedEntries;
+  claudeGuardHookEntries = map (entry: entry // {
+    hooks = map (hook: hook // {
+      command = builtins.replaceStrings [ "@claudeGuardsStore@" ] [ "${claudeGuardsStore}" ] hook.command;
+    }) entry.hooks;
+  }) (builtins.tail claudeManagedEntries);
   claudeLinuxSettings = pkgs.writeText "claude-settings.json" (builtins.toJSON (claudeUserSettings // {
     hooks = claudeUserSettings.hooks // {
       PreToolUse = claudeUserSettings.hooks.PreToolUse ++ [
@@ -29,7 +36,7 @@ let
             command = ''/bin/bash -p "$HOME/.claude/hooks/mem-pre-tool-use.sh"'';
           }) claudeProbeHookEntry.hooks;
         })
-      ];
+      ] ++ claudeGuardHookEntries;
     };
   }));
 in
@@ -288,7 +295,7 @@ in
     # there). Off for one session with PI_REPLY_STYLE=0.
     ".pi/agent/extensions/reply-style.ts".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/pi/extensions/reply-style.ts";
     ".pi/agent/reply-style.md".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/agents/reply-style.md";
-    ".pi/agent/extensions/no-comments.ts".source = config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/pi/extensions/no-comments.ts";
+    ".pi/agent/extensions/no-comments.ts".source = "${claudeGuardsStore}/programs/pi/extensions/no-comments.ts";
 
     # Custom pi-subagents agents (user scope: ~/.pi/agent/agents/*.md), next to the
     # builtins. recursive keeps the directory real, so pi-subagents can still write
