@@ -191,7 +191,10 @@ in
         OL_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OL_STAMP")"
       fi
 
-      if [ ! -f "$OL_FILE" ] || [ "$OL_SEED_HASH" != "$OL_PREV_HASH" ]; then
+      OL_TOML="$OL_DIR/settings.toml"
+      if [ ! -f "$OL_FILE" ] && [ -f "$OL_TOML" ] && ${pkgs.gnugrep}/bin/grep -q '^\[\[routing\.arrangements\]\]' "$OL_TOML"; then
+        echo "omniwm: no settings.luau yet, and settings.toml has this machine's monitor arrangements: leaving the conversion to OmniWM 0.9's first launch; the seed is installed at the next rebuild, keeping them"
+      elif [ ! -f "$OL_FILE" ] || [ "$OL_SEED_HASH" != "$OL_PREV_HASH" ]; then
         if [ -n "$DRY_RUN_CMD" ]; then
           echo "would install $OL_SEED to $OL_FILE, keeping this machine's monitor arrangements"
           echo "would write $OL_STAMP"
