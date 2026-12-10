@@ -1304,8 +1304,8 @@ local settings: OmniWMSettings = {
     shellPermissions = {
         programs = {},
         services = {
-            lyrics = true,
-            weather = true,
+            lyrics = false,
+            weather = false,
         },
         widgets = {},
     },

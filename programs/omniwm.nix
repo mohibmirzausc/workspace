@@ -221,4 +221,36 @@ in
         fi
       fi
     '');
+
+  home.activation.installOmniwmShell = lib.mkIf pkgs.stdenv.isDarwin
+    (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      OS_DIR="$HOME/.config/omniwm/shell"
+      OS_FILE="$OS_DIR/shell.luau"
+      OS_SEED="${./omniwm/shell.luau}"
+      OS_STAMP="$OS_DIR/.seed-hash-shell"
+
+      OS_SEED_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OS_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_PREV_HASH=""
+      if [ -f "$OS_STAMP" ]; then
+        OS_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OS_STAMP")"
+      fi
+
+      if [ ! -f "$OS_FILE" ] || [ "$OS_SEED_HASH" != "$OS_PREV_HASH" ]; then
+        if [ -n "$DRY_RUN_CMD" ]; then
+          echo "would install $OS_SEED to $OS_FILE"
+        else
+          ${pkgs.coreutils}/bin/mkdir -p "$OS_DIR"
+          if [ -L "$OS_FILE" ]; then
+            ${pkgs.coreutils}/bin/rm "$OS_FILE"
+          fi
+          if [ -f "$OS_FILE" ] && ! ${pkgs.diffutils}/bin/cmp -s "$OS_FILE" "$OS_SEED"; then
+            OS_BACKUP="$OS_FILE.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+            ${pkgs.coreutils}/bin/cp -p "$OS_FILE" "$OS_BACKUP"
+            echo "omniwm: saved the current shell.luau as $OS_BACKUP before installing the new seed"
+          fi
+          ${pkgs.coreutils}/bin/install -m 644 "$OS_SEED" "$OS_FILE"
+          printf '%s\n' "$OS_SEED_HASH" > "$OS_STAMP"
+        fi
+      fi
+    '');
 }
