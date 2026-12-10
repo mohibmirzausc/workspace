@@ -642,6 +642,8 @@ in
       # See programs/wallspace.nix for the module side.
     ] ++ lib.optionals features.wallspace [
       "wallspace"
+    ] ++ lib.optionals (!features.work) [
+      "tradingview"
     ];
   };
 
