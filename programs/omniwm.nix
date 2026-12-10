@@ -110,6 +110,10 @@ let
     exec ${pkgs.python3.withPackages (ps: [ ps.tomlkit ])}/bin/python3 \
       ${./omniwm/keep-workspace-state.py} "$@"
   '';
+
+  keepLuauRouting = pkgs.writeShellScript "omniwm-keep-luau-routing" ''
+    exec ${pkgs.python3}/bin/python3 ${./omniwm/keep-luau-routing.py} "$@"
+  '';
 in
 {
   home.activation.installOmniwmConfig = lib.mkIf pkgs.stdenv.isDarwin
@@ -165,6 +169,52 @@ in
           printf '%s\n' "$SEED_HASH" > "$OW_STAMP"
         else
           echo "would write $OW_STAMP"
+        fi
+      fi
+    '');
+  home.activation.installOmniwmLuau = lib.mkIf pkgs.stdenv.isDarwin
+    (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      OL_DIR="$HOME/.config/omniwm"
+      OL_FILE="$OL_DIR/settings.luau"
+      OL_SEED="${./omniwm/settings.luau}"
+      OL_STAMP="$OL_DIR/.seed-hash-luau"
+
+      $DRY_RUN_CMD mkdir -p "$OL_DIR"
+
+      if [ -L "$OL_FILE" ]; then
+        $DRY_RUN_CMD rm "$OL_FILE"
+      fi
+
+      OL_SEED_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OL_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OL_PREV_HASH=""
+      if [ -f "$OL_STAMP" ]; then
+        OL_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OL_STAMP")"
+      fi
+
+      if [ ! -f "$OL_FILE" ] || [ "$OL_SEED_HASH" != "$OL_PREV_HASH" ]; then
+        if [ -n "$DRY_RUN_CMD" ]; then
+          echo "would install $OL_SEED to $OL_FILE, keeping this machine's monitor arrangements"
+          echo "would write $OL_STAMP"
+        else
+          OL_NEW="$OL_SEED"
+          OL_MERGED=""
+          if [ -f "$OL_FILE" ]; then
+            OL_MERGED="$(${pkgs.coreutils}/bin/mktemp)"
+            if OL_ERR="$(${keepLuauRouting} "$OL_SEED" "$OL_FILE" 2>&1 >"$OL_MERGED")"; then
+              OL_NEW="$OL_MERGED"
+            else
+              echo "warning: could not keep OmniWM monitor arrangements ($(printf '%s\n' "$OL_ERR" | ${pkgs.coreutils}/bin/tail -n 1)); installing the plain seed"
+            fi
+            if ! ${pkgs.diffutils}/bin/cmp -s "$OL_FILE" "$OL_NEW"; then
+              OL_BACKUP="$OL_FILE.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+              ${pkgs.coreutils}/bin/cp -p "$OL_FILE" "$OL_BACKUP"
+              echo "omniwm: saved the current settings.luau as $OL_BACKUP before installing the new seed"
+            fi
+          fi
+          ${pkgs.coreutils}/bin/install -m 600 "$OL_NEW" "$OL_FILE" \
+            || { ${pkgs.coreutils}/bin/rm -f "$OL_MERGED"; false; }
+          ${pkgs.coreutils}/bin/rm -f "$OL_MERGED"
+          printf '%s\n' "$OL_SEED_HASH" > "$OL_STAMP"
         fi
       fi
     '');
