@@ -237,7 +237,7 @@ in
                       key_code = "u";
                       modifiers.mandatory = [ "control" "option" "command" ];
                     };
-                    to = [{ shell_command = "${pkgs.python3}/bin/python3 ${config.home.homeDirectory}/.config/cmux/attention.py jump"; }];
+                    to = [{ shell_command = "${config.home.profileDirectory}/bin/python3 ${config.home.homeDirectory}/.config/cmux/attention.py jump"; }];
                   }
                 ];
               }
@@ -394,29 +394,11 @@ in
     };
   };
 
-  # Force Karabiner to re-read karabiner.json after activation.
-  #
-  # Karabiner watches the config file for changes, but home-manager installs it
-  # by swapping the SYMLINK at that path to a new nix-store target. That does
-  # not modify the file Karabiner is watching, so the watcher never fires and
-  # the daemon keeps enforcing the PREVIOUS config -- silently, with no error
-  # and nothing in its log. Symptom: you rebuild, the JSON on disk is correct,
-  # and your keys still behave the old way until something unrelated (a reboot,
-  # a sleep/wake cycle) happens to restart the service.
-  #
-  # That cost a long debugging session: Karabiner's log showed its last config
-  # load at 00:31 while the rebuild had written at 00:35, so a whole batch of
-  # hotkey changes appeared to do nothing.
-  #
-  # kickstart -k restarts the console user server, which reloads the config on
-  # startup. Only the user-level agent is touched; the root Core-Service and the
-  # DriverKit extension are left alone, so this does not disturb the virtual HID
-  # device or require any privilege.
   home.activation.installKarabinerConfig = lib.mkIf pkgs.stdenv.isDarwin
     (lib.hm.dag.entryAfter [ "linkGeneration" ] ''
       KB_DIR="$HOME/.config/karabiner"
       KB_FILE="$KB_DIR/karabiner.json"
-      KB_SEED="$HOME/.local/share/karabiner/seed.json"
+      KB_SEED="${config.home.file.".local/share/karabiner/seed.json".source}"
       KB_STAMP="$KB_DIR/.seed-hash"
 
       $DRY_RUN_CMD mkdir -p "$KB_DIR"
@@ -432,9 +414,19 @@ in
       fi
 
       if [ ! -f "$KB_FILE" ] || [ "$SEED_HASH" != "$PREV_HASH" ]; then
+        if [ -f "$KB_FILE" ]; then
+          CUR_HASH="$(${pkgs.coreutils}/bin/sha256sum "$KB_FILE" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+          if [ "$CUR_HASH" != "$PREV_HASH" ] && [ "$CUR_HASH" != "$SEED_HASH" ]; then
+            KB_BACKUP="$KB_FILE.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+            $DRY_RUN_CMD ${pkgs.coreutils}/bin/cp -p "$KB_FILE" "$KB_BACKUP"
+            echo "karabiner: karabiner.json changed since the last install; saved it as $KB_BACKUP before installing the new config" >&2
+          fi
+        fi
         $DRY_RUN_CMD ${pkgs.coreutils}/bin/install -m 600 "$KB_SEED" "$KB_FILE"
         if [ -z "$DRY_RUN_CMD" ]; then
           printf '%s\n' "$SEED_HASH" > "$KB_STAMP"
+        else
+          echo "would write $KB_STAMP"
         fi
       fi
     '');
