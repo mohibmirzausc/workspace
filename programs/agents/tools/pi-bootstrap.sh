@@ -26,9 +26,6 @@ for arg in "$@"; do
 done
 
 packages=(
-  # MO security baseline: file protection, path access, permission gates.
-  "git:github.com/mechanical-orchard/pi-guardrails@v0.15.0"
-
   # Agent-to-agent messaging between Pi sessions (Pi's analogue of Claude's
   # SendMessage/ListAgents, which Pi lacks). Same machine only.
   "npm:pi-intercom"
@@ -37,12 +34,18 @@ packages=(
   # design; several shared skills assume them. Lazily loaded, so it costs
   # almost no context until used.
   "npm:pi-subagents"
+)
 
-  # Momentum story tracking. The skill lives at plugins/momentum/skills in
-  # that repo rather than a top-level skills/, so Pi's auto-discovery misses
-  # it -- home.activation.linkMomentumSkillForPi links it after install.
+work_packages=(
+  "git:github.com/mechanical-orchard/pi-guardrails@v0.15.0"
   "git:github.com/mechanical-orchard/momentum-tracker"
 )
+
+if [ -e "$HOME/.config/workspace/work" ]; then
+  packages=("${work_packages[@]}" "${packages[@]}")
+else
+  echo "Not a work machine (no ~/.config/workspace/work): skipping mechanical-orchard packages: ${work_packages[*]}"
+fi
 
 command -v pi >/dev/null || {
   echo "pi not found on PATH. It comes from the pi-coding-agent brew in" >&2
