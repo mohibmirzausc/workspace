@@ -182,7 +182,15 @@ in
       $DRY_RUN_CMD mkdir -p "$OL_DIR"
 
       if [ -L "$OL_FILE" ]; then
-        $DRY_RUN_CMD rm "$OL_FILE"
+        if [ -n "$DRY_RUN_CMD" ]; then
+          echo "would replace the symlink $OL_FILE with a copy of its target"
+        elif [ -f "$OL_FILE" ]; then
+          OL_REAL="$(${pkgs.coreutils}/bin/mktemp "$OL_DIR/.settings.luau.XXXXXX")"
+          ${pkgs.coreutils}/bin/cp -L "$OL_FILE" "$OL_REAL"
+          ${pkgs.coreutils}/bin/mv -f "$OL_REAL" "$OL_FILE"
+        else
+          ${pkgs.coreutils}/bin/rm "$OL_FILE"
+        fi
       fi
 
       OL_SEED_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OL_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
@@ -231,7 +239,9 @@ in
       OS_PROFILE_DIR="$OS_DIR/graphite"
       OS_PROFILE_SEED="${./omniwm/shell-graphite}"
 
-      OS_SEED_HASH="$( { ${pkgs.coreutils}/bin/sha256sum "$OS_SEED"; cd "$OS_PROFILE_SEED" && ${pkgs.findutils}/bin/find . -type f | LC_ALL=C ${pkgs.coreutils}/bin/sort | ${pkgs.findutils}/bin/xargs ${pkgs.coreutils}/bin/sha256sum; } | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_ROOT_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OS_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_PROFILE_HASH="$(cd "$OS_PROFILE_SEED" && ${pkgs.findutils}/bin/find . -type f | LC_ALL=C ${pkgs.coreutils}/bin/sort | ${pkgs.findutils}/bin/xargs ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_SEED_HASH="$OS_ROOT_HASH-$OS_PROFILE_HASH"
       OS_PREV_HASH=""
       if [ -f "$OS_STAMP" ]; then
         OS_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OS_STAMP")"
@@ -243,7 +253,13 @@ in
         else
           ${pkgs.coreutils}/bin/mkdir -p "$OS_DIR"
           if [ -L "$OS_FILE" ]; then
-            ${pkgs.coreutils}/bin/rm "$OS_FILE"
+            if [ -f "$OS_FILE" ]; then
+              OS_REAL="$(${pkgs.coreutils}/bin/mktemp "$OS_DIR/.shell.luau.XXXXXX")"
+              ${pkgs.coreutils}/bin/cp -L "$OS_FILE" "$OS_REAL"
+              ${pkgs.coreutils}/bin/mv -f "$OS_REAL" "$OS_FILE"
+            else
+              ${pkgs.coreutils}/bin/rm "$OS_FILE"
+            fi
           fi
           if [ -f "$OS_FILE" ] && ! ${pkgs.diffutils}/bin/cmp -s "$OS_FILE" "$OS_SEED"; then
             OS_BACKUP="$OS_FILE.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
@@ -251,13 +267,17 @@ in
             echo "omniwm: saved the current shell.luau as $OS_BACKUP before installing the new seed"
           fi
           ${pkgs.coreutils}/bin/install -m 644 "$OS_SEED" "$OS_FILE"
-          if [ -d "$OS_PROFILE_DIR" ] && ! ${pkgs.diffutils}/bin/diff -r -q "$OS_PROFILE_DIR" "$OS_PROFILE_SEED" >/dev/null 2>&1; then
-            OS_PROFILE_BACKUP="$OS_PROFILE_DIR.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
-            ${pkgs.coreutils}/bin/cp -Rp "$OS_PROFILE_DIR" "$OS_PROFILE_BACKUP"
-            echo "omniwm: saved the current graphite shell profile as $OS_PROFILE_BACKUP before installing the new seed"
+          if [ -L "$OS_PROFILE_DIR" ] || ! [ -d "$OS_PROFILE_DIR" ] || ! ${pkgs.diffutils}/bin/diff -r -q "$OS_PROFILE_DIR" "$OS_PROFILE_SEED" >/dev/null 2>&1; then
+            OS_PROFILE_NEW="$(${pkgs.coreutils}/bin/mktemp -d "$OS_DIR/.graphite.XXXXXX")"
+            ${pkgs.coreutils}/bin/cp -R --no-preserve=mode "$OS_PROFILE_SEED"/. "$OS_PROFILE_NEW"/
+            ${pkgs.coreutils}/bin/chmod 755 "$OS_PROFILE_NEW"
+            if [ -e "$OS_PROFILE_DIR" ] || [ -L "$OS_PROFILE_DIR" ]; then
+              OS_PROFILE_BACKUP="$OS_PROFILE_DIR.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+              ${pkgs.coreutils}/bin/mv "$OS_PROFILE_DIR" "$OS_PROFILE_BACKUP"
+              echo "omniwm: moved the current graphite shell profile to $OS_PROFILE_BACKUP before installing the new seed"
+            fi
+            ${pkgs.coreutils}/bin/mv "$OS_PROFILE_NEW" "$OS_PROFILE_DIR"
           fi
-          ${pkgs.coreutils}/bin/mkdir -p "$OS_PROFILE_DIR"
-          ${pkgs.coreutils}/bin/cp -R --no-preserve=mode "$OS_PROFILE_SEED"/. "$OS_PROFILE_DIR"/
           printf '%s\n' "$OS_SEED_HASH" > "$OS_STAMP"
         fi
       fi
