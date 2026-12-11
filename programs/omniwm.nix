@@ -228,8 +228,10 @@ in
       OS_FILE="$OS_DIR/shell.luau"
       OS_SEED="${./omniwm/shell.luau}"
       OS_STAMP="$OS_DIR/.seed-hash-shell"
+      OS_PROFILE_DIR="$OS_DIR/graphite"
+      OS_PROFILE_SEED="${./omniwm/shell-graphite}"
 
-      OS_SEED_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OS_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_SEED_HASH="$( { ${pkgs.coreutils}/bin/sha256sum "$OS_SEED"; cd "$OS_PROFILE_SEED" && ${pkgs.findutils}/bin/find . -type f | LC_ALL=C ${pkgs.coreutils}/bin/sort | ${pkgs.findutils}/bin/xargs ${pkgs.coreutils}/bin/sha256sum; } | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
       OS_PREV_HASH=""
       if [ -f "$OS_STAMP" ]; then
         OS_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OS_STAMP")"
@@ -237,7 +239,7 @@ in
 
       if [ ! -f "$OS_FILE" ] || [ "$OS_SEED_HASH" != "$OS_PREV_HASH" ]; then
         if [ -n "$DRY_RUN_CMD" ]; then
-          echo "would install $OS_SEED to $OS_FILE"
+          echo "would install $OS_SEED to $OS_FILE and $OS_PROFILE_SEED to $OS_PROFILE_DIR"
         else
           ${pkgs.coreutils}/bin/mkdir -p "$OS_DIR"
           if [ -L "$OS_FILE" ]; then
@@ -249,6 +251,13 @@ in
             echo "omniwm: saved the current shell.luau as $OS_BACKUP before installing the new seed"
           fi
           ${pkgs.coreutils}/bin/install -m 644 "$OS_SEED" "$OS_FILE"
+          if [ -d "$OS_PROFILE_DIR" ] && ! ${pkgs.diffutils}/bin/diff -r -q "$OS_PROFILE_DIR" "$OS_PROFILE_SEED" >/dev/null 2>&1; then
+            OS_PROFILE_BACKUP="$OS_PROFILE_DIR.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+            ${pkgs.coreutils}/bin/cp -Rp "$OS_PROFILE_DIR" "$OS_PROFILE_BACKUP"
+            echo "omniwm: saved the current graphite shell profile as $OS_PROFILE_BACKUP before installing the new seed"
+          fi
+          ${pkgs.coreutils}/bin/mkdir -p "$OS_PROFILE_DIR"
+          ${pkgs.coreutils}/bin/cp -R --no-preserve=mode "$OS_PROFILE_SEED"/. "$OS_PROFILE_DIR"/
           printf '%s\n' "$OS_SEED_HASH" > "$OS_STAMP"
         fi
       fi

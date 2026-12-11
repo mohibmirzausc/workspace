@@ -1,0 +1,27 @@
+return {
+    theme = "graphite",
+    leading = { "workspaces" },
+    center = {},
+    trailing = { "system-stats" },
+    priority = { "workspaces", "system-stats" },
+    widgets = {
+        workspaces = { indicator = "pills" },
+    },
+    workspaceBar = {
+        position = "overlappingMenuBar",
+        height = 48,
+        fullWidth = false,
+        reserveLayoutSpace = false,
+        transparentBackground = false,
+        solidBlackBackground = false,
+        backgroundOpacity = 1,
+        barFill = "background/0.97",
+        barBorder = "border/0.7",
+        showItemBackgrounds = true,
+        showAccentHighlights = true,
+        showLabels = true,
+        systemStatsButton = true,
+        xOffset = 0,
+        yOffset = 0,
+    },
+}
