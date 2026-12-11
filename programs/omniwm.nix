@@ -110,6 +110,10 @@ let
     exec ${pkgs.python3.withPackages (ps: [ ps.tomlkit ])}/bin/python3 \
       ${./omniwm/keep-workspace-state.py} "$@"
   '';
+
+  keepLuauRouting = pkgs.writeShellScript "omniwm-keep-luau-routing" ''
+    exec ${pkgs.python3}/bin/python3 ${./omniwm/keep-luau-routing.py} "$@"
+  '';
 in
 {
   home.activation.installOmniwmConfig = lib.mkIf pkgs.stdenv.isDarwin
@@ -165,6 +169,116 @@ in
           printf '%s\n' "$SEED_HASH" > "$OW_STAMP"
         else
           echo "would write $OW_STAMP"
+        fi
+      fi
+    '');
+  home.activation.installOmniwmLuau = lib.mkIf pkgs.stdenv.isDarwin
+    (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      OL_DIR="$HOME/.config/omniwm"
+      OL_FILE="$OL_DIR/settings.luau"
+      OL_SEED="${./omniwm/settings.luau}"
+      OL_STAMP="$OL_DIR/.seed-hash-luau"
+
+      $DRY_RUN_CMD mkdir -p "$OL_DIR"
+
+      if [ -L "$OL_FILE" ]; then
+        if [ -n "$DRY_RUN_CMD" ]; then
+          echo "would replace the symlink $OL_FILE with a copy of its target"
+        elif [ -f "$OL_FILE" ]; then
+          OL_REAL="$(${pkgs.coreutils}/bin/mktemp "$OL_DIR/.settings.luau.XXXXXX")"
+          ${pkgs.coreutils}/bin/cp -L "$OL_FILE" "$OL_REAL"
+          ${pkgs.coreutils}/bin/mv -f "$OL_REAL" "$OL_FILE"
+        else
+          ${pkgs.coreutils}/bin/rm "$OL_FILE"
+        fi
+      fi
+
+      OL_SEED_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OL_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OL_PREV_HASH=""
+      if [ -f "$OL_STAMP" ]; then
+        OL_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OL_STAMP")"
+      fi
+
+      OL_TOML="$OL_DIR/settings.toml"
+      if [ ! -f "$OL_FILE" ] && [ -f "$OL_TOML" ] && ${pkgs.gnugrep}/bin/grep -q '^\[\[routing\.arrangements\]\]' "$OL_TOML"; then
+        echo "omniwm: no settings.luau yet, and settings.toml has this machine's monitor arrangements: leaving the conversion to OmniWM 0.9's first launch; the seed is installed at the next rebuild, keeping them"
+      elif [ ! -f "$OL_FILE" ] || [ "$OL_SEED_HASH" != "$OL_PREV_HASH" ]; then
+        if [ -n "$DRY_RUN_CMD" ]; then
+          echo "would install $OL_SEED to $OL_FILE, keeping this machine's monitor arrangements"
+          echo "would write $OL_STAMP"
+        else
+          OL_NEW="$OL_SEED"
+          OL_MERGED=""
+          if [ -f "$OL_FILE" ]; then
+            OL_MERGED="$(${pkgs.coreutils}/bin/mktemp)"
+            if OL_ERR="$(${keepLuauRouting} "$OL_SEED" "$OL_FILE" 2>&1 >"$OL_MERGED")"; then
+              OL_NEW="$OL_MERGED"
+            else
+              echo "warning: could not keep OmniWM monitor arrangements ($(printf '%s\n' "$OL_ERR" | ${pkgs.coreutils}/bin/tail -n 1)); installing the plain seed"
+            fi
+            if ! ${pkgs.diffutils}/bin/cmp -s "$OL_FILE" "$OL_NEW"; then
+              OL_BACKUP="$OL_FILE.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+              ${pkgs.coreutils}/bin/cp -p "$OL_FILE" "$OL_BACKUP"
+              echo "omniwm: saved the current settings.luau as $OL_BACKUP before installing the new seed"
+            fi
+          fi
+          ${pkgs.coreutils}/bin/install -m 600 "$OL_NEW" "$OL_FILE" \
+            || { ${pkgs.coreutils}/bin/rm -f "$OL_MERGED"; false; }
+          ${pkgs.coreutils}/bin/rm -f "$OL_MERGED"
+          printf '%s\n' "$OL_SEED_HASH" > "$OL_STAMP"
+        fi
+      fi
+    '');
+
+  home.activation.installOmniwmShell = lib.mkIf pkgs.stdenv.isDarwin
+    (lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      OS_DIR="$HOME/.config/omniwm/shell"
+      OS_FILE="$OS_DIR/shell.luau"
+      OS_SEED="${./omniwm/shell.luau}"
+      OS_STAMP="$OS_DIR/.seed-hash-shell"
+      OS_PROFILE_DIR="$OS_DIR/graphite"
+      OS_PROFILE_SEED="${./omniwm/shell-graphite}"
+
+      OS_ROOT_HASH="$(${pkgs.coreutils}/bin/sha256sum "$OS_SEED" | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_PROFILE_HASH="$(cd "$OS_PROFILE_SEED" && ${pkgs.findutils}/bin/find . -type f | LC_ALL=C ${pkgs.coreutils}/bin/sort | ${pkgs.findutils}/bin/xargs ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/sha256sum | ${pkgs.coreutils}/bin/cut -d' ' -f1)"
+      OS_SEED_HASH="$OS_ROOT_HASH-$OS_PROFILE_HASH"
+      OS_PREV_HASH=""
+      if [ -f "$OS_STAMP" ]; then
+        OS_PREV_HASH="$(${pkgs.coreutils}/bin/cat "$OS_STAMP")"
+      fi
+
+      if [ ! -f "$OS_FILE" ] || [ "$OS_SEED_HASH" != "$OS_PREV_HASH" ]; then
+        if [ -n "$DRY_RUN_CMD" ]; then
+          echo "would install $OS_SEED to $OS_FILE and $OS_PROFILE_SEED to $OS_PROFILE_DIR"
+        else
+          ${pkgs.coreutils}/bin/mkdir -p "$OS_DIR"
+          if [ -L "$OS_FILE" ]; then
+            if [ -f "$OS_FILE" ]; then
+              OS_REAL="$(${pkgs.coreutils}/bin/mktemp "$OS_DIR/.shell.luau.XXXXXX")"
+              ${pkgs.coreutils}/bin/cp -L "$OS_FILE" "$OS_REAL"
+              ${pkgs.coreutils}/bin/mv -f "$OS_REAL" "$OS_FILE"
+            else
+              ${pkgs.coreutils}/bin/rm "$OS_FILE"
+            fi
+          fi
+          if [ -f "$OS_FILE" ] && ! ${pkgs.diffutils}/bin/cmp -s "$OS_FILE" "$OS_SEED"; then
+            OS_BACKUP="$OS_FILE.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+            ${pkgs.coreutils}/bin/cp -p "$OS_FILE" "$OS_BACKUP"
+            echo "omniwm: saved the current shell.luau as $OS_BACKUP before installing the new seed"
+          fi
+          ${pkgs.coreutils}/bin/install -m 644 "$OS_SEED" "$OS_FILE"
+          if [ -L "$OS_PROFILE_DIR" ] || ! [ -d "$OS_PROFILE_DIR" ] || ! ${pkgs.diffutils}/bin/diff -r -q "$OS_PROFILE_DIR" "$OS_PROFILE_SEED" >/dev/null 2>&1; then
+            OS_PROFILE_NEW="$(${pkgs.coreutils}/bin/mktemp -d "$OS_DIR/.graphite.XXXXXX")"
+            ${pkgs.coreutils}/bin/cp -R --no-preserve=mode "$OS_PROFILE_SEED"/. "$OS_PROFILE_NEW"/
+            ${pkgs.coreutils}/bin/chmod 755 "$OS_PROFILE_NEW"
+            if [ -e "$OS_PROFILE_DIR" ] || [ -L "$OS_PROFILE_DIR" ]; then
+              OS_PROFILE_BACKUP="$OS_PROFILE_DIR.bak-$(${pkgs.coreutils}/bin/date +%Y%m%d-%H%M%S)"
+              ${pkgs.coreutils}/bin/mv "$OS_PROFILE_DIR" "$OS_PROFILE_BACKUP"
+              echo "omniwm: moved the current graphite shell profile to $OS_PROFILE_BACKUP before installing the new seed"
+            fi
+            ${pkgs.coreutils}/bin/mv "$OS_PROFILE_NEW" "$OS_PROFILE_DIR"
+          fi
+          printf '%s\n' "$OS_SEED_HASH" > "$OS_STAMP"
         fi
       fi
     '');
