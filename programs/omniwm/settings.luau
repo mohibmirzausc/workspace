@@ -1191,6 +1191,30 @@ local settings: OmniWMSettings = {
             binding = "Unassigned",
             id = "toggleSystemStats",
         },
+        {
+            binding = "Unassigned",
+            id = "switchWorkspace.9",
+        },
+        {
+            binding = "Unassigned",
+            id = "moveToWorkspace.9",
+        },
+        {
+            binding = "Unassigned",
+            id = "switchWorkspace.10",
+        },
+        {
+            binding = "Unassigned",
+            id = "moveToWorkspace.10",
+        },
+        {
+            binding = "Unassigned",
+            id = "moveColumnToWorkspace.9",
+        },
+        {
+            binding = "Unassigned",
+            id = "moveColumnToWorkspace.10",
+        },
     },
     island = {
         enabled = false,
