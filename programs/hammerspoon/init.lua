@@ -204,6 +204,67 @@ end
 -- nowhere in karabiner.nix nor in any of OmniWM's 188 hotkeys.
 hs.hotkey.bind({ "ctrl", "alt", "cmd" }, "h", M.hangUp)
 
+local OMNIWMCTL_PATHS = {
+  "/Applications/OmniWM.app/Contents/MacOS/omniwmctl",
+  "/opt/homebrew/bin/omniwmctl",
+}
+
+local function omniwmctlPath()
+  for _, path in ipairs(OMNIWMCTL_PATHS) do
+    if hs.fs.attributes(path) then return path end
+  end
+end
+
+function M.focusedWorkspaceFromQuery(output)
+  local ok, decoded = pcall(hs.json.decode, output or "")
+  if not ok or type(decoded) ~= "table" then return nil end
+  local payload = type(decoded.result) == "table" and decoded.result.payload or nil
+  local workspaces = type(payload) == "table" and payload.workspaces or nil
+  local workspace = type(workspaces) == "table" and workspaces[1] or nil
+  if type(workspace) ~= "table" or type(workspace.rawName) ~= "string" then return nil end
+  local displayName = type(workspace.displayName) == "string" and workspace.displayName or workspace.rawName
+  return workspace.rawName, displayName
+end
+
+local function renameSucceeded(exitCode, output)
+  return exitCode == 0 or (output or ""):find('"no_change"', 1, true) ~= nil
+end
+
+function M.renameFocusedWorkspace()
+  local ctl = omniwmctlPath()
+  if not ctl then
+    hs.alert.show("omniwmctl not found", 1.5)
+    return
+  end
+  M.renameQuery = hs.task.new(ctl, function(queryExit, queryOut)
+    local rawName, displayName = M.focusedWorkspaceFromQuery(queryOut)
+    if queryExit ~= 0 or not rawName then
+      hs.alert.show("No focused workspace to rename", 1.5)
+      return
+    end
+    local restoreTo = hs.window.frontmostWindow()
+    hs.focus()
+    local button, text = hs.dialog.textPrompt(
+      "Rename workspace " .. rawName,
+      "An empty name shows the workspace number again.",
+      displayName,
+      "Rename",
+      "Cancel"
+    )
+    if restoreTo then restoreTo:focus() end
+    if button ~= "Rename" then return end
+    M.renameTask = hs.task.new(ctl, function(renameExit, renameOut, renameErr)
+      if not renameSucceeded(renameExit, renameOut) then
+        hs.alert.show("Rename failed: " .. ((renameErr ~= "" and renameErr) or renameOut or ""), 3)
+      end
+    end, { "workspace", "rename", rawName, text })
+    M.renameTask:start()
+  end, { "query", "workspaces", "--focused", "--format", "json" })
+  M.renameQuery:start()
+end
+
+hs.hotkey.bind({ "ctrl", "alt", "cmd" }, "r", M.renameFocusedWorkspace)
+
 -- Diagnostic: HUD on every microphone input-volume change. Temporary, to find
 -- what keeps lowering it. See mic-volume-hud.lua.
 M.micVolumeHud = require("mic-volume-hud")
