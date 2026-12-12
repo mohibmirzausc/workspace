@@ -215,6 +215,6 @@
   "alwaysThinkingEnabled": false,
   "statusLine": {
     "type": "command",
-    "command": "~/.claude/hooks/statusline.sh"
+    "command": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \"$HOME/.claude/hooks/statusline.ts\""
   }
 }
