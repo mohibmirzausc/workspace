@@ -1,73 +1,84 @@
 #!/bin/bash
 
-# Read JSON input from stdin
 input=$(cat)
 
-# Extract model display name
-model_name=$(echo "$input" | jq -r '.model.display_name // .model.id // "Unknown"')
-model_short=$(echo "$model_name" | sed -E 's/Claude ([0-9.]+\s*)?//' | sed -E 's/\s+/ /g' | xargs)
+IFS=$'\x1f' read -r model ctx_pct current_dir project_dir added removed tokens_in tokens_out cost five_hour seven_day < <(
+  printf '%s' "$input" | jq -r '
+    def short: if . >= 1000000 then ((. / 100000 | floor) / 10 | tostring) + "M"
+               elif . >= 1000 then ((. / 1000 | floor) | tostring) + "k"
+               else (. | floor | tostring) end;
+    def pct: if type == "number" then (. | round | tostring) else "" end;
+    (.context_window // {}) as $cw
+    | [
+        ((.model.display_name // .model.id // "?") | sub("^Claude "; "")),
+        (if ($cw.used_percentage | type) == "number" then $cw.used_percentage | pct
+         elif (($cw.total_input_tokens // 0) > 0 and ($cw.context_window_size // 0) > 0)
+           then ($cw.total_input_tokens * 100 / $cw.context_window_size) | pct
+         else "" end),
+        (.workspace.current_dir // .cwd // ""),
+        (.workspace.project_dir // ""),
+        (.cost.total_lines_added // 0 | tostring),
+        (.cost.total_lines_removed // 0 | tostring),
+        (if ($cw.total_input_tokens // 0) > 0 then $cw.total_input_tokens | short else "" end),
+        (if ($cw.total_output_tokens // 0) > 0 then $cw.total_output_tokens | short else "" end),
+        (if (.cost.total_cost_usd // 0) > 0 then (.cost.total_cost_usd * 100 | round) / 100 | tostring else "" end),
+        (.rate_limits.five_hour.used_percentage | pct),
+        (.rate_limits.seven_day.used_percentage | pct)
+      ]
+    | join("\u001f")
+  ' 2>/dev/null
+)
 
-# Get context percentage
-context_pct=$(echo "$input" | jq -r '.context_window.used_percentage // empty')
+dim=$'\033[2m'
+reset=$'\033[0m'
+sep=" ${dim}•${reset} "
 
-# If context_window not available, calculate from transcript
-if [ -z "$context_pct" ]; then
-    transcript_path=$(echo "$input" | jq -r '.transcript_path // ""')
-    if [ -n "$transcript_path" ] && [ -f "$transcript_path" ]; then
-        total_tokens=$(jq -s '[.[].message.usage | select(. != null) | (.cache_read_input_tokens // 0) + (.input_tokens // 0) + (.cache_creation_input_tokens // 0)] | add' "$transcript_path" 2>/dev/null)
-        if [ -n "$total_tokens" ] && [ "$total_tokens" -gt 0 ]; then
-            context_pct=$((total_tokens * 100 / 200000))
-        fi
-    fi
-fi
+level_color() {
+  local value=$1 warn=$2 high=$3
+  if [ "$value" -ge "$high" ]; then printf '\033[31m'
+  elif [ "$value" -ge "$warn" ]; then printf '\033[33m'
+  else printf '\033[36m'
+  fi
+}
 
-# Extract directory info
-current_dir=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // ""')
-project_dir=$(echo "$input" | jq -r '.workspace.project_dir // ""')
-
-# Show relative path if in project, otherwise show current dir basename
-if [ -n "$project_dir" ] && [ "$current_dir" != "$project_dir" ]; then
-    rel_dir="${current_dir#$project_dir/}"
-    dir_display="$rel_dir"
+if [ -n "$project_dir" ] && [ "$current_dir" != "$project_dir" ] && [ "${current_dir#"$project_dir"/}" != "$current_dir" ]; then
+  place="${current_dir#"$project_dir"/}"
 else
-    dir_display=$(basename "$current_dir")
+  place=$(basename "${current_dir:-?}")
 fi
 
-# Extract code changes
-lines_added=$(echo "$input" | jq -r '.cost.total_lines_added // 0')
-lines_removed=$(echo "$input" | jq -r '.cost.total_lines_removed // 0')
+out=$(printf '\033[32m[%s]\033[0m' "${model:-?}")
 
-# Build output with colors
-# Format: [Model] Context% • Dir • +lines/-lines
-
-# Model name (green)
-printf "\033[32m[%s]\033[0m" "$model_short"
-
-# Context percentage with color coding based on danger zones
-if [ -n "$context_pct" ] && [ "$context_pct" -gt 0 ]; then
-    # Round to integer for comparison
-    pct_int=$(printf "%.0f" "$context_pct")
-
-    if [ "$pct_int" -ge 75 ]; then
-        # 75%+ = RED (critical - very high error rate)
-        printf " \033[31m%d%%\033[0m" "$pct_int"
-    elif [ "$pct_int" -ge 50 ]; then
-        # 50-74% = YELLOW (warning - entering dumb zone)
-        printf " \033[33m%d%%\033[0m" "$pct_int"
-    else
-        # 0-49% = CYAN (safe zone)
-        printf " \033[36m%d%%\033[0m" "$pct_int"
-    fi
+if [ -n "$ctx_pct" ] && [ "$ctx_pct" -gt 0 ]; then
+  out+=" $(level_color "$ctx_pct" 50 75)${ctx_pct}%${reset}"
 fi
 
-# Directory (dim white/gray)
-if [ -n "$dir_display" ]; then
-    printf " \033[2m•\033[0m \033[37m%s\033[0m" "$dir_display"
+out+="${sep}\033[37m${place}${reset}"
+
+if [ "${added:-0}" -gt 0 ] || [ "${removed:-0}" -gt 0 ]; then
+  changes=""
+  [ "$added" -gt 0 ] && changes+=$'\033[32m'"+${added}${reset}"
+  [ "$added" -gt 0 ] && [ "$removed" -gt 0 ] && changes+=" "
+  [ "$removed" -gt 0 ] && changes+=$'\033[31m'"-${removed}${reset}"
+  out+="${sep}${changes}"
 fi
 
-# Code changes (green for added, red for removed)
-if [ "$lines_added" -gt 0 ] || [ "$lines_removed" -gt 0 ]; then
-    printf " \033[2m•\033[0m"
-    [ "$lines_added" -gt 0 ] && printf " \033[32m+%d\033[0m" "$lines_added"
-    [ "$lines_removed" -gt 0 ] && printf " \033[31m-%d\033[0m" "$lines_removed"
+if [ -n "$tokens_in" ] || [ -n "$tokens_out" ]; then
+  out+="${sep}${dim}↑${reset}${tokens_in:-0} ${dim}↓${reset}${tokens_out:-0}"
 fi
+
+if [ -n "$cost" ]; then
+  out+="${sep}\033[33m$(printf '$%.2f' "$cost")${reset}"
+fi
+
+limits=""
+if [ -n "$five_hour" ]; then
+  limits+="${dim}5h${reset} $(level_color "$five_hour" 50 80)${five_hour}%${reset}"
+fi
+if [ -n "$seven_day" ]; then
+  [ -n "$limits" ] && limits+=" "
+  limits+="${dim}7d${reset} $(level_color "$seven_day" 50 80)${seven_day}%${reset}"
+fi
+[ -n "$limits" ] && out+="${sep}${limits}"
+
+printf '%b' "$out"
