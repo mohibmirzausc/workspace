@@ -1,0 +1,47 @@
+id: no-exec-sync
+language: typescript
+severity: error
+message: execSync and exec from child_process run a shell. Use spawnSync or execFileSync with an argument array.
+rule:
+  any:
+    - pattern: execSync($$$)
+    - pattern: $O.execSync($$$)
+    - pattern: require($M).exec($$$)
+    - kind: import_specifier
+      any:
+        - has:
+            field: name
+            regex: ^exec$
+        - all:
+            - has:
+                field: name
+                regex: ^execSync$
+            - has:
+                field: alias
+                kind: identifier
+      inside:
+        kind: import_statement
+        stopBy: end
+        has:
+          field: source
+          regex: ^["'](node:)?child_process["']$
+    - kind: variable_declarator
+      all:
+        - has:
+            field: name
+            kind: object_pattern
+            any:
+              - has:
+                  kind: shorthand_property_identifier_pattern
+                  regex: ^exec$
+              - has:
+                  kind: pair_pattern
+                  has:
+                    field: key
+                    regex: ^(execSync|exec)$
+        - has:
+            field: value
+            pattern: require($M)
+constraints:
+  M:
+    regex: ^["'](node:)?child_process["']$

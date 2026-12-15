@@ -1,0 +1,25 @@
+id: no-shell-true
+language: typescript
+severity: error
+message: "A shell option makes the command a shell string. Pass an argument array and leave shell out, or set it to false."
+rule:
+  any:
+    - kind: pair
+      all:
+        - has:
+            field: key
+            regex: ^["']?shell["']?$
+        - not:
+            has:
+              field: value
+              kind: "false"
+        - inside:
+            kind: object
+            inside:
+              kind: arguments
+    - kind: shorthand_property_identifier
+      regex: ^shell$
+      inside:
+        kind: object
+        inside:
+          kind: arguments

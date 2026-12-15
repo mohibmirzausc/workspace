@@ -1,0 +1,326 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative } from "node:path";
+
+export type Mode = "full" | "staged" | "base";
+export type Place = { file: string; start: number; end: number };
+export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; file: string; line: number; endLine?: number; other?: Place; message: string };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[] };
+export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string };
+
+type Ranges = Map<string, [number, number][]>;
+type Clone = { firstFile: { name: string; start: number; end: number }; secondFile: { name: string; start: number; end: number } };
+
+const GLOBAL_DIR = import.meta.dirname;
+const DEFAULT_BASE = "origin/main";
+const OPT_OUT_FILE = ".code-hygiene.json";
+const OPT_OUT_KEYS = new Set(["disable"]);
+const JSCPD_KEYS = new Set(["path", "pattern", "ignore", "format", "formatsExts", "minTokens", "minLines", "maxLines", "maxSize", "threshold", "mode", "gitignore", "absolute", "ignorePattern", "noSymlinks", "skipLocal", "reporters", "silent", "output"]);
+const JSCPD_LIMITS = { maxLines: 100000, maxSize: "10mb" };
+const FILE_BATCH = 400;
+const WHOLE_FILE: [number, number] = [1, Number.MAX_SAFE_INTEGER];
+const GIT_DIFF = ["-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"];
+const MISSING_TOOL = (tool: string) =>
+  `${tool} not found on PATH. It comes from Nix (workspace home.nix). Do not install it with npm, npx or brew: ask the user to run ~/src/workspace/install.sh, and say in your report that code hygiene was not checked.`;
+const HOW_TO_REACT =
+  "Fix the code: reuse the existing helper or share one. Do not edit .code-hygiene.json, .jscpd.json, sgconfig.yml or lint rules to pass. If a finding looks wrong, tell the user.";
+
+function unquote(path: string): string {
+  if (!path.startsWith('"')) return path;
+  const escapes: Record<string, string> = { n: "\n", t: "\t", '"': '"', "\\": "\\", a: "\x07", b: "\b", f: "\f", r: "\r", v: "\v" };
+  const bytes: number[] = [];
+  const body = path.slice(1, -1);
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i]!;
+    if (c !== "\\") {
+      bytes.push(...Buffer.from(c));
+      continue;
+    }
+    const next = body[i + 1] ?? "";
+    if (/[0-7]/.test(next)) {
+      bytes.push(parseInt(body.slice(i + 1, i + 4), 8));
+      i += 3;
+    } else {
+      bytes.push(...Buffer.from(escapes[next] ?? next));
+      i += 1;
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+export function addedLines(diff: string): Ranges {
+  const ranges: Ranges = new Map();
+  let file: string | undefined;
+  let oldLeft = 0;
+  let newLeft = 0;
+  for (const line of diff.split("\n")) {
+    if (oldLeft > 0 || newLeft > 0) {
+      if (line.startsWith("-")) oldLeft--;
+      else if (line.startsWith("+")) newLeft--;
+      else if (line.startsWith(" ")) {
+        oldLeft--;
+        newLeft--;
+      }
+      continue;
+    }
+    if (line.startsWith("diff --git ")) {
+      file = undefined;
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).replace(/\t$/, "");
+      file = target === "/dev/null" ? undefined : unquote(target).replace(/^b\//, "");
+      continue;
+    }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (!hunk) continue;
+    oldLeft = hunk[1] === undefined ? 1 : Number(hunk[1]);
+    const start = Number(hunk[2]);
+    newLeft = hunk[3] === undefined ? 1 : Number(hunk[3]);
+    if (file === undefined || newLeft === 0) continue;
+    ranges.set(file, [...(ranges.get(file) ?? []), [start, start + newLeft - 1]]);
+  }
+  return ranges;
+}
+
+const touches = (ranges: Ranges, file: string, start: number, end: number) =>
+  (ranges.get(file) ?? []).some(([a, b]) => a <= end && start <= b);
+
+class SetupError extends Error {}
+
+function run(cmd: string, args: string[], cwd: string, env: NodeJS.ProcessEnv) {
+  const r = spawnSync(cmd, args, { cwd, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  if (r.error) {
+    if ((r.error as NodeJS.ErrnoException).code === "ENOENT") throw new SetupError(MISSING_TOOL(cmd));
+    throw new SetupError(`${cmd} ${args[0] ?? ""} could not run: ${r.error.message}`);
+  }
+  return { status: r.status ?? -1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+function git(args: string[], root: string, env: NodeJS.ProcessEnv): string {
+  const r = run("git", args, root, env);
+  if (r.status !== 0) throw new SetupError(`git ${args.join(" ")} failed: ${r.stderr.trim()}`);
+  return r.stdout;
+}
+
+function readJson(path: string, label: string): Record<string, unknown> {
+  try {
+    const data = JSON.parse(readFileSync(path, "utf8"));
+    if (typeof data !== "object" || data === null || Array.isArray(data)) throw new Error("not a JSON object");
+    return data as Record<string, unknown>;
+  } catch (e) {
+    throw new SetupError(`${label}: ${(e as Error).message}`);
+  }
+}
+
+function checkKeys(data: Record<string, unknown>, allowed: Set<string>, label: string) {
+  const unknown = Object.keys(data).filter((k) => !allowed.has(k));
+  if (unknown.length) throw new SetupError(`${label}: unknown key ${unknown.join(", ")} (allowed: ${[...allowed].join(", ")})`);
+}
+
+function readOptOut(root: string): Set<string> {
+  const path = join(root, OPT_OUT_FILE);
+  if (!existsSync(path)) return new Set();
+  const data = readJson(path, OPT_OUT_FILE);
+  checkKeys(data, OPT_OUT_KEYS, OPT_OUT_FILE);
+  const disable = data.disable ?? [];
+  if (!Array.isArray(disable) || !disable.every((x) => typeof x === "string")) throw new SetupError(`${OPT_OUT_FILE}: "disable" must be a list of rule ids`);
+  return new Set(disable);
+}
+
+function checkRepoSgconfig(path: string) {
+  const text = readFileSync(path, "utf8");
+  if (/^\s*customLanguages\s*:/m.test(text)) {
+    throw new SetupError("sgconfig.yml in this repo sets customLanguages, which makes ast-grep load a native library from the repo. code-hygiene does not run that. Ask the user whether this repo is trusted.");
+  }
+}
+
+function astGrep(layer: "global" | "repo", config: string, root: string, files: string[] | undefined, env: NodeJS.ProcessEnv): Finding[] {
+  const batches: string[][] = [];
+  if (files === undefined) batches.push(["."]);
+  else for (let i = 0; i < files.length; i += FILE_BATCH) batches.push(files.slice(i, i + FILE_BATCH));
+  const findings: Finding[] = [];
+  for (const batch of batches) {
+    const r = run("ast-grep", ["scan", "-c", config, "--json=stream", "--", ...batch], root, env);
+    if (r.status !== 0 && r.status !== 1) throw new SetupError(`ast-grep scan (${layer} rules) failed: ${r.stderr.trim() || `exit ${r.status}`}`);
+    for (const l of r.stdout.split("\n")) {
+      if (!l.trim()) continue;
+      const m = JSON.parse(l) as { ruleId: string; file: string; message: string; range: { start: { line: number }; end: { line: number } } };
+      findings.push({ layer, id: m.ruleId, file: m.file, line: m.range.start.line + 1, endLine: m.range.end.line + 1, message: m.message });
+    }
+  }
+  return findings;
+}
+
+function stringList(value: unknown, label: string, key: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((x) => typeof x === "string")) throw new SetupError(`${label}: "${key}" must be a list of strings`);
+  return value;
+}
+
+function jscpdSettings(root: string, globalDir: string): { settings: Record<string, unknown>; label: string } {
+  const pkg = join(root, "package.json");
+  if (existsSync(pkg) && "jscpd" in readJson(pkg, "package.json")) {
+    throw new SetupError('package.json has a "jscpd" key. code-hygiene does not read it: move the settings to .jscpd.json.');
+  }
+  const repoConfig = join(root, ".jscpd.json");
+  if (!existsSync(repoConfig)) return { settings: readJson(join(globalDir, "jscpd.json"), "global jscpd.json"), label: "the global default" };
+  const settings = readJson(repoConfig, ".jscpd.json");
+  checkKeys(settings, JSCPD_KEYS, ".jscpd.json");
+  return { settings, label: ".jscpd.json" };
+}
+
+function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, globalDir: string, env: NodeJS.ProcessEnv, notes: string[]): Finding[] {
+  const { settings, label } = jscpdSettings(root, globalDir);
+  const out = mkdtempSync(join(tmpdir(), "code-hygiene-jscpd-"));
+  try {
+    const config = join(out, "config.json");
+    const { path, ignore, ...rest } = settings;
+    const paths = stringList(path, label, "path").map((p) => (isAbsolute(p) ? p : `./${p}`));
+    const ignores = stringList(ignore, label, "ignore");
+    if (ignores.some((p) => p.includes(","))) throw new SetupError(`${label}: an "ignore" entry has a comma, which jscpd reads as two patterns`);
+    writeFileSync(config, JSON.stringify({ ...JSCPD_LIMITS, ...rest, output: out, reporters: ["json"], silent: true, absolute: false }));
+    const args = ["--config", config, "--store", "", "--reporters", "json", "--output", out, "--silent"];
+    if (ignores.length) args.push("--ignore", ignores.join(","));
+    const r = run("jscpd", [...args, "--", ...(paths.length ? paths : ["."])], root, env);
+    const reportPath = join(out, "jscpd-report.json");
+    if (!existsSync(reportPath)) {
+      if (r.status !== 0) throw new SetupError(`jscpd failed (exit ${r.status}): ${(r.stderr || r.stdout).trim().split("\n").slice(-3).join(" ")}`);
+      return [];
+    }
+    const report = JSON.parse(readFileSync(reportPath, "utf8")) as { duplicates: Clone[]; statistics: { total: { percentage: number; clones: number } } };
+    const rel = (name: string) => (isAbsolute(name) ? relative(root, name) : name);
+    if (mode === "full") {
+      const { percentage, clones } = report.statistics.total;
+      const threshold = typeof settings.threshold === "number" ? settings.threshold : undefined;
+      if (threshold !== undefined && percentage > threshold) {
+        return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${clones} copies, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base origin/main to see the copies your change added.` }];
+      }
+      if (clones > 0) {
+        const n = `${clones} ${clones === 1 ? "copy" : "copies"} (${percentage}% duplicated lines)`;
+        notes.push(threshold === undefined ? `jscpd: ${n}; no threshold set. Run code-hygiene --base origin/main to see copies your change added.` : `jscpd: ${n}, within the threshold of ${threshold}%`);
+      }
+      return [];
+    }
+    const findings: Finding[] = [];
+    for (const c of report.duplicates) {
+      const sides: Place[] = [c.firstFile, c.secondFile].map((s) => ({ file: rel(s.name), start: s.start, end: s.end }));
+      for (const [i, side] of sides.entries()) {
+        if (!ranges || !touches(ranges, side.file, side.start, side.end)) continue;
+        const other = sides[1 - i]!;
+        findings.push({ layer: "duplicates", id: "duplicate", file: side.file, line: side.start, endLine: side.end, other, message: `lines ${side.start}-${side.end} copy ${other.file}:${other.start}-${other.end}; reuse it or share one helper` });
+        break;
+      }
+    }
+    return findings;
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+}
+
+function changedRanges(root: string, mode: Mode, base: string | undefined, env: NodeJS.ProcessEnv): Ranges {
+  if (mode === "staged") {
+    const staged = git(["diff", "--cached", "--name-only", "-z"], root, env).split("\0").filter(Boolean);
+    const unstaged = new Set(git(["diff", "--name-only", "-z"], root, env).split("\0").filter(Boolean));
+    const both = staged.filter((f) => unstaged.has(f));
+    if (both.length) throw new SetupError(`unstaged changes in ${both.slice(0, 5).join(", ")}${both.length > 5 ? " and more" : ""}. --staged reads the files on disk, so stage them (git add) or check with --base instead.`);
+    return addedLines(git([...GIT_DIFF, "--cached"], root, env));
+  }
+  const ref = base ?? DEFAULT_BASE;
+  const mb = run("git", ["merge-base", "--end-of-options", ref, "HEAD"], root, env);
+  if (mb.status !== 0) throw new SetupError(`git merge-base ${ref} HEAD failed: ${mb.stderr.trim() || "no common commit"}`);
+  const ranges = addedLines(git([...GIT_DIFF, mb.stdout.trim()], root, env));
+  for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"], root, env).split("\0").filter(Boolean)) ranges.set(f, [WHOLE_FILE]);
+  return ranges;
+}
+
+function dedupe(findings: Finding[]): Finding[] {
+  const seen = new Set<string>();
+  return findings.filter((f) => {
+    const key = `${f.id}\0${f.file}\0${f.line}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function runHygiene(opts: Options): Report {
+  const env = opts.env ?? process.env;
+  const mode = opts.mode ?? "full";
+  const globalDir = opts.globalDir ?? GLOBAL_DIR;
+  const notes: string[] = [];
+  try {
+    const top = run("git", ["rev-parse", "--show-toplevel"], opts.cwd, env);
+    if (top.status !== 0) throw new SetupError(`${opts.cwd} is not inside a git repository`);
+    const root = top.stdout.trim();
+    const ranges = mode === "full" ? undefined : changedRanges(root, mode, opts.base, env);
+    const files = ranges ? [...ranges.keys()].filter((f) => existsSync(join(root, f))) : undefined;
+    const disabled = readOptOut(root);
+    const repoSg = join(root, "sgconfig.yml");
+    if (existsSync(repoSg)) checkRepoSgconfig(repoSg);
+
+    const findings: Finding[] = [];
+    if (!files || files.length) findings.push(...astGrep("global", join(globalDir, "sgconfig.yml"), root, files, env).filter((f) => !disabled.has(f.id)));
+    if (existsSync(repoSg)) {
+      const t = run("ast-grep", ["test", "--skip-snapshot-tests"], root, env);
+      if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
+      if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env));
+    }
+    if (!disabled.has("duplicates")) findings.push(...duplicates(root, mode, ranges, globalDir, env, notes));
+
+    const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
+    const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
+    return { findings: sorted, errors: [], notes };
+  } catch (e) {
+    if (e instanceof SetupError) return { findings: [], errors: [e.message], notes };
+    throw e;
+  }
+}
+
+export function formatReport(r: Report): string {
+  const lines = [
+    ...r.errors.map((e) => `error: ${e}`),
+    ...r.findings.map((f) => `${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`),
+    ...r.notes.map((n) => `note: ${n}`),
+  ];
+  if (r.findings.length && !r.errors.length) lines.push(HOW_TO_REACT);
+  return lines.join("\n");
+}
+
+function main(argv: string[]): number {
+  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--json]   (--base defaults to origin/main)";
+  let mode: Mode = "full";
+  let base: string | undefined;
+  let json = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--staged") mode = "staged";
+    else if (a === "--base") {
+      mode = "base";
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        base = next;
+        i++;
+      }
+    } else if (a === "--json") json = true;
+    else if (a === "-h" || a === "--help") {
+      console.log(usage);
+      return 0;
+    } else {
+      console.error(usage);
+      return 2;
+    }
+  }
+  let r: Report;
+  try {
+    r = runHygiene({ cwd: process.cwd(), mode, base });
+  } catch (e) {
+    r = { findings: [], errors: [`code-hygiene crashed: ${(e as Error).stack ?? String(e)}`], notes: [] };
+  }
+  const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
+  if (text) console.log(text);
+  return r.errors.length ? 2 : r.findings.length ? 1 : 0;
+}
+
+if (import.meta.main) process.exitCode = main(process.argv.slice(2));

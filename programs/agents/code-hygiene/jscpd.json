@@ -1,0 +1,47 @@
+{
+  "minTokens": 50,
+  "maxLines": 100000,
+  "maxSize": "10mb",
+  "ignore": [
+    "**/.git/**",
+    "**/.worktrees/**",
+    "**/*.test.*",
+    "**/test/**",
+    "**/tests/**",
+    "**/fixtures/**",
+    "**/node_modules/**",
+    "**/vendor/**",
+    "**/dist/**",
+    "**/build/**",
+    "**/*.lock",
+    "**/package-lock.json",
+    "**/*.min.js"
+  ],
+  "formatsExts": {
+    "typescript": [
+      "ts",
+      "mts",
+      "cts"
+    ],
+    "javascript": [
+      "js",
+      "mjs",
+      "cjs"
+    ],
+    "go": [
+      "go"
+    ],
+    "python": [
+      "py"
+    ],
+    "bash": [
+      "sh",
+      "bash"
+    ],
+    "nix": [
+      "nix"
+    ]
+  },
+  "gitignore": true,
+  "absolute": false
+}
