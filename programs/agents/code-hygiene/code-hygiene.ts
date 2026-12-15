@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative } from "node:path";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
@@ -288,8 +288,46 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
+type Run = { source: string; mode: Mode; base: string | null; exit: number; findings: number | null };
+
+function logPath(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.CODE_HYGIENE_LOG === "off") return undefined;
+  if (env.CODE_HYGIENE_LOG) return env.CODE_HYGIENE_LOG;
+  const state = env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state");
+  return join(state, "code-hygiene", "runs.jsonl");
+}
+
+function recordRun(run: Run, env: NodeJS.ProcessEnv = process.env) {
+  const path = logPath(env);
+  if (!path) return;
+  const line = { time: new Date().toISOString(), ...run, cwd: process.cwd(), agent: env.MEM_AGENT || null, session: env.MEM_SESSION || null };
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, JSON.stringify(line) + "\n");
+  } catch {
+    return;
+  }
+}
+
+function record(argv: string[], usage: string): number {
+  let source: string | undefined;
+  let exit: string | undefined;
+  for (let i = 0; i < argv.length; i += 2) {
+    if (argv[i] === "--source") source = argv[i + 1];
+    else if (argv[i] === "--exit") exit = argv[i + 1];
+    else source = exit = undefined;
+  }
+  if (!source || !exit || !/^\d+$/.test(exit)) {
+    console.error(usage);
+    return 2;
+  }
+  recordRun({ source, mode: "full", base: null, exit: Number(exit), findings: null });
+  return 0;
+}
+
 function main(argv: string[]): number {
-  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--json]   (--base defaults to origin/main)";
+  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--json]   (--base defaults to origin/main)\n       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)";
+  if (argv[0] === "record") return record(argv.slice(1), usage);
   let mode: Mode = "full";
   let base: string | undefined;
   let json = false;
@@ -320,7 +358,9 @@ function main(argv: string[]): number {
   }
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
-  return r.errors.length ? 2 : r.findings.length ? 1 : 0;
+  const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (base ?? DEFAULT_BASE) : null, exit, findings: r.findings.length });
+  return exit;
 }
 
 if (import.meta.main) process.exitCode = main(process.argv.slice(2));

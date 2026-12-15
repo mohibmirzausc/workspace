@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,11 @@ import { describe, it } from "node:test";
 import { addedLines, runHygiene } from "./code-hygiene.ts";
 
 const CLI = join(import.meta.dirname, "code-hygiene.ts");
-const cli = (cwd: string, ...args: string[]) => spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI, ...args], { cwd, encoding: "utf8" });
+const scratchLog = () => join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "runs.jsonl");
+const cliWith = (env: NodeJS.ProcessEnv, cwd: string, ...args: string[]) =>
+  spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI, ...args], { cwd, encoding: "utf8", env: { ...process.env, CODE_HYGIENE_LOG: scratchLog(), ...env } });
+const cli = (cwd: string, ...args: string[]) => cliWith({}, cwd, ...args);
+const logLines = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", args, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" } });
@@ -327,5 +331,86 @@ describe("what full mode scans for copies", () => {
       ".jscpd.json": '{ "path": ["src"], "ignore": ["src/skip/**"], "minTokens": 30 }\n',
     });
     assert.match(runHygiene({ cwd: dir }).notes.join("\n"), /jscpd: 1 copy/);
+  });
+});
+
+describe("run log", () => {
+  it("adds one line per CLI run with the mode, the result and the agent", () => {
+    const dir = repo({ "a.ts": 'eval("1");\n' });
+    const log = scratchLog();
+    const r = cliWith({ CODE_HYGIENE_LOG: log, MEM_AGENT: "tester", MEM_SESSION: "S1" }, dir);
+    assert.equal(r.status, 1);
+    const [line, ...rest] = logLines(log);
+    assert.deepEqual(rest, []);
+    assert.equal(line.source, "code-hygiene");
+    assert.equal(line.mode, "full");
+    assert.equal(line.exit, 1);
+    assert.equal(line.findings, 1);
+    assert.equal(line.agent, "tester");
+    assert.equal(line.session, "S1");
+    assert.ok(line.cwd.endsWith(dir.split("/").pop()!));
+    assert.ok(!Number.isNaN(Date.parse(line.time)));
+  });
+
+  it("records the base ref of a --base run and null for an unknown agent", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const log = scratchLog();
+    cliWith({ CODE_HYGIENE_LOG: log, MEM_AGENT: "", MEM_SESSION: "" }, dir, "--base", "main");
+    const [line] = logLines(log);
+    assert.equal(line.mode, "base");
+    assert.equal(line.base, "main");
+    assert.equal(line.exit, 0);
+    assert.equal(line.agent, null);
+  });
+
+  it("record lets a repo gate that calls jscpd and ast-grep itself add a line", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const log = scratchLog();
+    const r = cliWith({ CODE_HYGIENE_LOG: log, MEM_AGENT: "tester" }, dir, "record", "--source", "memory-gate", "--exit", "1");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "");
+    const [line] = logLines(log);
+    assert.equal(line.source, "memory-gate");
+    assert.equal(line.mode, "full");
+    assert.equal(line.exit, 1);
+    assert.equal(line.findings, null);
+    assert.equal(line.agent, "tester");
+  });
+
+  it("record without --source and --exit is a usage error and writes nothing", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const log = scratchLog();
+    assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--exit", "1").status, 2);
+    assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--source", "x", "--exit", "one").status, 2);
+    assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--source", "x", "--exit", "1", "--bogus", "y").status, 2);
+    assert.equal(existsSync(log), false);
+  });
+
+  it("a log that cannot be written does not change the result or the output", () => {
+    const dir = repo({ "a.ts": 'eval("1");\n' });
+    const blocker = join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "file");
+    writeFileSync(blocker, "");
+    const broken = cliWith({ CODE_HYGIENE_LOG: join(blocker, "runs.jsonl") }, dir);
+    const normal = cli(dir);
+    assert.equal(broken.status, 1);
+    assert.equal(broken.stdout, normal.stdout);
+    assert.equal(broken.stderr, "");
+  });
+
+  it("CODE_HYGIENE_LOG=off writes no log", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const home = mkdtempSync(join(tmpdir(), "code-hygiene-home-"));
+    assert.equal(cliWith({ CODE_HYGIENE_LOG: "off", XDG_STATE_HOME: home }, dir).status, 0);
+    assert.deepEqual(readdirSync(home), []);
+    assert.equal(existsSync(join(dir, "off")), false);
+  });
+
+  it("without CODE_HYGIENE_LOG it writes to code-hygiene/runs.jsonl under XDG_STATE_HOME", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const home = mkdtempSync(join(tmpdir(), "code-hygiene-home-"));
+    const env = { ...process.env, XDG_STATE_HOME: home };
+    delete env.CODE_HYGIENE_LOG;
+    spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI], { cwd: dir, encoding: "utf8", env });
+    assert.equal(logLines(join(home, "code-hygiene", "runs.jsonl")).length, 1);
   });
 });
