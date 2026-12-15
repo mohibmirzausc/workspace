@@ -8,7 +8,7 @@
 | **Repo** | The repo: `sgconfig.yml`, `lint/rules/`, `lint/tests/`, `.jscpd.json` | Rules about that repo's own code ("check process liveness only through `lock.ts`") | The repo owner, through a repo PR |
 
 - **ast-grep** runs the rules: first the global set (`sgconfig.yml` here), then the repo's `sgconfig.yml` if it has one. The repo's rule tests (`ast-grep test`) must pass, or the run is a setup error.
-- **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum; tests, fixtures, generated files, `.worktrees/` and git-ignored files are skipped). Files of any length are scanned: jscpd's own default skips files over 1000 lines, so `maxLines` and `maxSize` are raised unless the repo sets them.
+- **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum; tests (including Go `*_test.go` and Python `test_*.py`/`*_test.py`), fixtures, generated files, `.worktrees/` and git-ignored files are skipped). Files of any length are scanned: jscpd's own default skips files over 1000 lines, so `maxLines` and `maxSize` are raised unless the repo sets them.
 - The rules check TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`), not `.tsx`. They catch the usual ways to write each call, not every one: a value passed through a variable or a namespace import (`cp.exec`) can get past them.
 
 The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` live from `~/src/workspace`, so a rule change here reaches every agent when the main checkout is pulled. jscpd and ast-grep also come from `home.nix`.
@@ -17,9 +17,9 @@ The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` liv
 
 | Command | Checks | Duplicated code |
 |---|---|---|
-| `code-hygiene` | the whole repo | fails only above the repo's `.jscpd.json` `threshold`; otherwise prints a note |
+| `code-hygiene` | the whole repo | fails only above the repo's `.jscpd.json` `threshold`; otherwise prints a note. Either way it lists each copy (`copy: a.go:10-20 = b.go:30-40`, at most 50, then a count) |
 | `code-hygiene --staged` | only lines added in the staged change; refuses (exit 2) when a staged file also has unstaged edits, because the tools read the files on disk | fails when an added line is part of a copy |
-| `code-hygiene --base [<ref>]` | lines added since the merge base with `<ref>` (default `origin/main`): committed, staged, unstaged, and every line of untracked files that are not git-ignored | same as `--staged` |
+| `code-hygiene --base [<ref>]` | lines added since the merge base with `<ref>` (default: `base` in the repo's `.code-hygiene.json`, else `origin/main`): committed, staged, unstaged, and every line of untracked files that are not git-ignored | same as `--staged` |
 
 The two change modes never fail on old code, so they work in repos that have old copies or old rule hits.
 `--json` prints the report as JSON; a copy finding has `endLine` and `other` (the other place). Exit codes: 0 clean, 1 findings, 2 setup error (tool missing, bad or refused config, a failing repo rule test, not a git repo, or a crash). On exit 1 the text report ends with one line that tells the agent how to react.
@@ -44,6 +44,7 @@ code-hygiene runs in repos that other people wrote, so it does not trust their c
 - A repo `.jscpd.json` may use only these keys: `path`, `pattern`, `ignore`, `format`, `formatsExts`, `minTokens`, `minLines`, `maxLines`, `maxSize`, `threshold`, `mode`, `gitignore`, `absolute`, `ignorePattern`, `noSymlinks`, `skipLocal`, `reporters`, `silent`, `output`. Others (such as `store`, which makes jscpd load a module) are refused, and jscpd always runs with an in-memory store. Output settings are replaced by code-hygiene's own.
 - A `jscpd` key in `package.json` is refused, because jscpd would merge it in. Move the settings to `.jscpd.json`.
 - A rule that a repo copies from the global layer is reported once.
+- `.code-hygiene.json` may set `base`, the branch that `--base` compares with when no ref is given (for a repo whose work is not on `main`, for example `"base": "origin/onboarding"`). It must be a plain ref name: letters, digits, `.`, `_`, `/` and `-`, not starting with `.`, `/` or `-`, and without `..`. The report and the run log name the base that was used.
 
 ## Switching off a global rule in one repo
 
