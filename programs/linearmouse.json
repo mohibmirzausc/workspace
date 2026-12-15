@@ -4,6 +4,18 @@
     {
       "if" : {
         "device" : {
+          "category" : "mouse"
+        }
+      },
+      "scrolling" : {
+        "reverse" : {
+          "vertical" : true
+        }
+      }
+    },
+    {
+      "if" : {
+        "device" : {
           "category" : "mouse",
           "productID" : "0x27da",
           "productName" : "Karabiner DriverKit VirtualHIDPointing 1.8.0",
@@ -22,6 +34,35 @@
               "type" : "changeSpeed"
             }
           }
+        },
+        "reverse" : {
+          "vertical" : false
+        }
+      }
+    },
+    {
+      "if" : {
+        "device" : {
+          "category" : "mouse",
+          "productID" : "0xb01b",
+          "productName" : "M585\/M590",
+          "vendorID" : "0x046d"
+        }
+      },
+      "scrolling" : {
+        "acceleration" : {
+          "vertical" : 1.15
+        },
+        "modifiers" : {
+          "vertical" : {
+            "shift" : {
+              "scale" : 3,
+              "type" : "changeSpeed"
+            }
+          }
+        },
+        "reverse" : {
+          "vertical" : true
         }
       }
     },
@@ -58,7 +99,12 @@
               "controlID" : 91
             },
             "action" : {
-              "keyPress" : [ "controlRight", "optionRight", "commandRight", "arrowLeft" ]
+              "keyPress" : [
+                "controlRight",
+                "optionRight",
+                "commandRight",
+                "arrowLeft"
+              ]
             }
           },
           {
@@ -67,7 +113,12 @@
               "controlID" : 93
             },
             "action" : {
-              "keyPress" : [ "controlRight", "optionRight", "commandRight", "arrowRight" ]
+              "keyPress" : [
+                "controlRight",
+                "optionRight",
+                "commandRight",
+                "arrowRight"
+              ]
             }
           },
           {
