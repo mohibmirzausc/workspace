@@ -1,0 +1,11 @@
+id: no-shell-true
+valid:
+  - |
+    spawnSync("git", ["status"], { stdio: "inherit" })
+  - |
+    spawn("ls", [], { shell: false })
+invalid:
+  - |
+    spawnSync("git status", { shell: true })
+  - |
+    spawn(cmd, args, { cwd, shell: true })

@@ -1,0 +1,9 @@
+id: no-exec-sync
+language: typescript
+severity: error
+message: execSync and exec run a shell. Use spawnSync or execFileSync with an argument array.
+rule:
+  pattern: $F($$$)
+constraints:
+  F:
+    regex: ^(execSync|exec)$

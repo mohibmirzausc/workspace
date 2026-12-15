@@ -1,0 +1,8 @@
+id: no-eval
+language: typescript
+severity: error
+message: eval and new Function run strings as code.
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: new Function($$$)

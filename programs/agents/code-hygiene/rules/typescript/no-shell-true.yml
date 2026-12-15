@@ -1,0 +1,13 @@
+id: no-shell-true
+language: typescript
+severity: error
+message: "shell: true makes the command a shell string. Pass an argument array without a shell."
+rule:
+  kind: pair
+  all:
+    - has:
+        field: key
+        regex: ^shell$
+    - has:
+        field: value
+        kind: "true"

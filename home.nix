@@ -146,6 +146,9 @@ in
     fd
     ast-grep
     (callPackage ./programs/jscpd { })
+    (writeShellScriptBin "code-hygiene" ''
+      exec ${nodejs}/bin/node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "${config.home.homeDirectory}/src/workspace/programs/agents/code-hygiene/code-hygiene.ts" "$@"
+    '')
     # direnv already configured in programs.direnv
 
     # Python with ticktick-sdk

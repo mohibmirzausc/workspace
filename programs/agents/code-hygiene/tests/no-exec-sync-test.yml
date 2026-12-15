@@ -1,0 +1,11 @@
+id: no-exec-sync
+valid:
+  - |
+    spawnSync("git", ["status"])
+  - |
+    execFileSync("git", ["status"])
+invalid:
+  - |
+    execSync("git status")
+  - |
+    exec(`rm ${path}`)

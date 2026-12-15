@@ -16,19 +16,23 @@ jscpd finds a problem nobody told it about. After you fix it, an ast-grep rule s
 
 ## Before you open a PR
 
-1. If the repo has its own check (for example `npm run check` or `npm run hygiene` in `~/src/memory`), run it.
-   It already includes both tools with the repo's settings. Do not raise a threshold or delete a rule to pass:
-   fix the code.
-2. If the repo has no check, look for copies you added:
+Run `code-hygiene --base origin/main` in the repo (or `--staged` before a commit). It checks only the lines your
+change adds, against two layers of rules:
 
-   ```bash
-   jscpd --silent --min-tokens 30 --pattern "**/*.ts" --ignore "**/*.test.ts" src
-   ```
+- **global** rules in `~/src/workspace/programs/agents/code-hygiene/` (true in any project);
+- **repo** rules, if the repo has `sgconfig.yml`, `lint/rules/` and `.jscpd.json`.
 
-   Change `--pattern` for the language. Nix needs `--formats-exts nix:nix`. jscpd skips paths under dot folders
-   (`.worktrees/`) without a warning, so run it from inside the worktree, on a relative path.
-3. For each copy that involves your change: reuse the existing helper, or move both copies into one shared helper.
-   Two copies that already differ in behaviour are a finding. Report the difference; do not pick one in silence.
+It also reports any added lines that copy existing code, with both places. Exit 0 is clean, 1 is findings, 2 is a
+setup error (read the message). `code-hygiene` with no flag checks the whole repo.
+
+If the repo has its own check (for example `npm run check` in `~/src/memory`), run that too. Do not raise a
+threshold, delete a rule or switch a rule off in `.code-hygiene.json` to pass: fix the code. For each copy: reuse
+the existing helper, or move both copies into one shared helper. Two copies that already differ in behaviour are a
+finding. Report the difference; do not pick one in silence.
+
+Plain `jscpd` still works for a quick look: `jscpd --silent --min-tokens 30 src`. Nix needs
+`--formats-exts nix:nix`, and jscpd skips paths under dot folders (`.worktrees/`) unless you run it from inside
+the worktree on a relative path.
 
 ## Searching with ast-grep
 
@@ -46,7 +50,9 @@ ast-grep run --lang go -p 'if err != nil { return $$$ }' .
 ## Turning a review finding into a rule
 
 When a review finds a mistake that a pattern can catch (a banned call, a helper that must be imported, not
-copied), make it permanent in a repo that has `sgconfig.yml`:
+copied), make it permanent. A rule about one repo goes in that repo (`sgconfig.yml`, `lint/`); a rule that is true
+in any project goes in the global layer (`~/src/workspace/programs/agents/code-hygiene/`, see its README, through a
+workspace PR):
 
 1. Add `lint/rules/<id>.yml` with `id`, `language`, `severity: error`, a `message` that says what to do
    instead, and the `rule`.

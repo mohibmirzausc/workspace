@@ -1,0 +1,9 @@
+id: no-eval
+valid:
+  - |
+    JSON.parse(text)
+invalid:
+  - |
+    eval(code)
+  - |
+    new Function("a", "return a")
