@@ -1,7 +1,10 @@
 {
   "minTokens": 50,
+  "maxLines": 100000,
+  "maxSize": "10mb",
   "ignore": [
     "**/.git/**",
+    "**/.worktrees/**",
     "**/*.test.*",
     "**/test/**",
     "**/tests/**",

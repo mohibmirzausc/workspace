@@ -1,8 +1,14 @@
 id: no-eval
 language: typescript
 severity: error
-message: eval and new Function run strings as code.
+message: eval and Function run strings as code. Parse data with JSON.parse, or call the function directly.
 rule:
   any:
     - pattern: eval($$$)
     - pattern: new Function($$$)
+    - pattern: Function($$$)
+    - pattern: $O.eval($$$)
+    - pattern: (0, eval)($$$)
+constraints:
+  O:
+    regex: ^(globalThis|window|global|self)$

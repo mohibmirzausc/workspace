@@ -2,8 +2,18 @@ id: no-eval
 valid:
   - |
     JSON.parse(text)
+  - |
+    page.eval(script)
+  - |
+    run(fn)
 invalid:
   - |
     eval(code)
   - |
     new Function("a", "return a")
+  - |
+    Function("return 1")()
+  - |
+    globalThis.eval(code)
+  - |
+    (0, eval)(code)

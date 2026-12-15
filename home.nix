@@ -147,7 +147,12 @@ in
     ast-grep
     (callPackage ./programs/jscpd { })
     (writeShellScriptBin "code-hygiene" ''
-      exec ${nodejs}/bin/node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "${config.home.homeDirectory}/src/workspace/programs/agents/code-hygiene/code-hygiene.ts" "$@"
+      script="${config.home.homeDirectory}/src/workspace/programs/agents/code-hygiene/code-hygiene.ts"
+      if [ ! -f "$script" ]; then
+        echo "error: $script is missing. Ask the user to pull ~/src/workspace main. Code hygiene was not checked." >&2
+        exit 2
+      fi
+      exec ${nodejs}/bin/node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$script" "$@"
     '')
     # direnv already configured in programs.direnv
 

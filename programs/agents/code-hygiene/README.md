@@ -8,7 +8,8 @@
 | **Repo** | The repo: `sgconfig.yml`, `lint/rules/`, `lint/tests/`, `.jscpd.json` | Rules about that repo's own code ("check process liveness only through `lock.ts`") | The repo owner, through a repo PR |
 
 - **ast-grep** runs the rules: first the global set (`sgconfig.yml` here), then the repo's `sgconfig.yml` if it has one. The repo's rule tests (`ast-grep test`) must pass, or the run is a setup error.
-- **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum, tests and generated files ignored).
+- **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum; tests, fixtures, generated files, `.worktrees/` and git-ignored files are skipped). Files of any length are scanned: jscpd's own default skips files over 1000 lines, so `maxLines` and `maxSize` are raised unless the repo sets them.
+- The rules check TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`), not `.tsx`. They catch the usual ways to write each call, not every one: a value passed through a variable or a namespace import (`cp.exec`) can get past them.
 
 The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` live from `~/src/workspace`, so a rule change here reaches every agent when the main checkout is pulled. jscpd and ast-grep also come from `home.nix`.
 
@@ -17,11 +18,20 @@ The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` liv
 | Command | Checks | Duplicated code |
 |---|---|---|
 | `code-hygiene` | the whole repo | fails only above the repo's `.jscpd.json` `threshold`; otherwise prints a note |
-| `code-hygiene --staged` | only lines added in the staged change | fails when an added line is part of a copy |
-| `code-hygiene --base <ref>` | only lines added since the merge base with `<ref>` (default `origin/main`), committed or not | same as `--staged` |
+| `code-hygiene --staged` | only lines added in the staged change; refuses (exit 2) when a staged file also has unstaged edits, because the tools read the files on disk | fails when an added line is part of a copy |
+| `code-hygiene --base [<ref>]` | lines added since the merge base with `<ref>` (default `origin/main`): committed, staged, unstaged, and every line of untracked files that are not git-ignored | same as `--staged` |
 
 The two change modes never fail on old code, so they work in repos that have old copies or old rule hits.
-`--json` prints the report as JSON. Exit codes: 0 clean, 1 findings, 2 setup error (tool missing, bad config, a failing repo rule test, not a git repo).
+`--json` prints the report as JSON; a copy finding has `endLine` and `other` (the other place). Exit codes: 0 clean, 1 findings, 2 setup error (tool missing, bad or refused config, a failing repo rule test, not a git repo, or a crash). On exit 1 the text report ends with one line that tells the agent how to react.
+
+## What the repo layer may configure
+
+code-hygiene runs in repos that other people wrote, so it does not trust their configuration files fully:
+
+- A repo `sgconfig.yml` with `customLanguages` is refused, because ast-grep would load a native library from the repo.
+- A repo `.jscpd.json` may use only these keys: `path`, `pattern`, `ignore`, `format`, `formatsExts`, `minTokens`, `minLines`, `maxLines`, `maxSize`, `threshold`, `mode`, `gitignore`, `absolute`, `ignorePattern`, `noSymlinks`, `skipLocal`, `reporters`, `silent`, `output`. Others (such as `store`, which makes jscpd load a module) are refused, and jscpd always runs with an in-memory store. Output settings are replaced by code-hygiene's own.
+- A `jscpd` key in `package.json` is refused, because jscpd would merge it in. Move the settings to `.jscpd.json`.
+- A rule that a repo copies from the global layer is reported once.
 
 ## Switching off a global rule in one repo
 
@@ -42,8 +52,8 @@ Add `.code-hygiene.json` to the repo root:
 
 ## Moving a repo rule to the global layer
 
-A repo rule moves here when it names no project paths or helpers, works for the language in general, and has caused no false alarms for some weeks. Remove the repo copy in the same change.
+A repo rule moves here when it names no project paths or helpers, works for the language in general, and has caused no false alarms for some weeks. Remove the repo copy in the same change: `.code-hygiene.json` switches off only global rules, so a repo copy would stay on.
 
 ## Tests
 
-`node --test programs/agents/code-hygiene/code-hygiene.test.ts` with jscpd and ast-grep on PATH. The tests build throwaway git repos in the temp folder.
+`node --test programs/agents/code-hygiene/code-hygiene.test.ts` with jscpd and ast-grep on PATH. The tests build throwaway git repos in the temp folder, and also run the global rules' own `ast-grep test`.

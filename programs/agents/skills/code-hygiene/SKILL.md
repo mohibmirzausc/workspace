@@ -1,6 +1,6 @@
 ---
 name: code-hygiene
-description: Use when writing or reviewing code, before opening a PR, or when a review finds a mistake that could come back. Runs jscpd (finds duplicated code) and ast-grep (structural search and project rules), explains how to read their output, and how to turn a review finding into a permanent ast-grep rule.
+description: Use when writing or reviewing code, before opening a PR, when asked to check for copy-paste or duplicated code, or when a review finds a mistake that could come back. Runs the `code-hygiene` command, which uses jscpd (finds duplicated code) and ast-grep (structural search and project rules), explains how to read their output, and how to turn a review finding into a permanent ast-grep rule.
 ---
 
 # Code hygiene: jscpd and ast-grep
@@ -20,19 +20,28 @@ Run `code-hygiene --base origin/main` in the repo (or `--staged` before a commit
 change adds, against two layers of rules:
 
 - **global** rules in `~/src/workspace/programs/agents/code-hygiene/` (true in any project);
-- **repo** rules, if the repo has `sgconfig.yml`, `lint/rules/` and `.jscpd.json`.
+- **repo** rules, if the repo has an `sgconfig.yml` (rules) or a `.jscpd.json` (copy settings); each works alone.
 
-It also reports any added lines that copy existing code, with both places. Exit 0 is clean, 1 is findings, 2 is a
-setup error (read the message). `code-hygiene` with no flag checks the whole repo.
+It also reports any added lines that copy existing code, with both places. `--base` includes untracked files.
+`--staged` refuses files that also have unstaged edits: stage them, or use `--base`.
+
+- Exit 0: clean.
+- Exit 1: findings. Fix them. Findings are only on lines your change adds; old code is not yours.
+- Exit 2: setup error, not a finding. Read the message. If a tool or the script is missing, do not install it
+  with npm, npx or brew: ask the user to run `~/src/workspace/install.sh` (or pull `~/src/workspace`), and say in
+  your report that code hygiene was not checked. If a repo's configuration is refused (for example
+  `customLanguages`), tell the user; do not work around it.
+
+`code-hygiene` with no flag checks the whole repo.
 
 If the repo has its own check (for example `npm run check` in `~/src/memory`), run that too. Do not raise a
-threshold, delete a rule or switch a rule off in `.code-hygiene.json` to pass: fix the code. For each copy: reuse
+threshold, add `ignore` entries, delete or weaken a rule, or switch a rule off in `.code-hygiene.json` to pass: fix
+the code. If a finding looks wrong, tell the user. For each copy: reuse
 the existing helper, or move both copies into one shared helper. Two copies that already differ in behaviour are a
 finding. Report the difference; do not pick one in silence.
 
-Plain `jscpd` still works for a quick look: `jscpd --silent --min-tokens 30 src`. Nix needs
-`--formats-exts nix:nix`, and jscpd skips paths under dot folders (`.worktrees/`) unless you run it from inside
-the worktree on a relative path.
+Plain `jscpd` still works for a quick look: `jscpd --silent --min-tokens 30 --max-lines 100000 src`. Nix needs
+`--formats-exts nix:nix`. Without `--max-lines`, jscpd skips files over 1000 lines.
 
 ## Searching with ast-grep
 
@@ -64,6 +73,11 @@ workspace PR):
 ## Limits
 
 - jscpd finds exact and renamed copies, not code that does the same thing in a different way.
-- jscpd output ends with advertising lines; ignore them.
+- Plain jscpd output ends with advertising lines; ignore them. `code-hygiene` hides them.
+- code-hygiene skips tests, fixtures, `.worktrees/` and git-ignored files, but not other dot folders. A repo that
+  keeps reference copies (for example under `.planning/`) needs an `ignore` entry in its `.jscpd.json`, added by
+  the repo owner.
+- The global rules catch the usual ways to write a call, not every one (a namespace import such as `cp.exec` gets
+  past them). Rules check `.ts` and `.js` files, not `.tsx`.
 - ast-grep from Nix may be older than the npm version a repo pins; rules that use only `pattern`, `kind`,
   `has`, `any`, `all` and `constraints` work in both.

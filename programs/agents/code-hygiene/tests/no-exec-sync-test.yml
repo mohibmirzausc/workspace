@@ -4,8 +4,32 @@ valid:
     spawnSync("git", ["status"])
   - |
     execFileSync("git", ["status"])
+  - |
+    /a(b)/.exec(text)
+  - |
+    db.exec("BEGIN")
+  - |
+    import { execFileSync, spawnSync } from "node:child_process"
+  - |
+    import { exec } from "./db.ts"
+  - |
+    import { execSync } from "node:child_process"
+  - |
+    const { execFileSync } = require("node:child_process")
 invalid:
   - |
     execSync("git status")
   - |
-    exec(`rm ${path}`)
+    cp.execSync("git status")
+  - |
+    require("child_process").execSync("ls")
+  - |
+    require("node:child_process").exec("ls")
+  - |
+    import { exec as run } from "node:child_process"
+  - |
+    import { exec } from "child_process"
+  - |
+    const { execSync: run } = require("child_process")
+  - |
+    const { exec } = require("child_process")

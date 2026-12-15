@@ -4,8 +4,20 @@ valid:
     spawnSync("git", ["status"], { stdio: "inherit" })
   - |
     spawn("ls", [], { shell: false })
+  - |
+    const prompt = { shell: "zsh" }
+  - |
+    writeNudge(home, name, `shell:${user}`)
 invalid:
   - |
     spawnSync("git status", { shell: true })
   - |
     spawn(cmd, args, { cwd, shell: true })
+  - |
+    spawn(cmd, { "shell": true })
+  - |
+    spawn(cmd, { shell })
+  - |
+    spawn(cmd, { shell: "/bin/sh" })
+  - |
+    spawn(cmd, { shell: !0 })
