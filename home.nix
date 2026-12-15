@@ -144,6 +144,8 @@ in
     # PATH here skips Pi's runtime download of those tools.
     ripgrep
     fd
+    ast-grep
+    (callPackage ./programs/jscpd { })
     # direnv already configured in programs.direnv
 
     # Python with ticktick-sdk

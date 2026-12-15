@@ -1,0 +1,8 @@
+{
+  "name": "jscpd-wrapper",
+  "version": "4.3.0",
+  "private": true,
+  "dependencies": {
+    "jscpd": "4.3.0"
+  }
+}
