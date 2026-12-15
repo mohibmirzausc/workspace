@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -9,8 +9,10 @@ import { addedLines, runHygiene } from "./code-hygiene.ts";
 
 const CLI = join(import.meta.dirname, "code-hygiene.ts");
 const scratchLog = () => join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "runs.jsonl");
+const IDENTITY_ENV = ["MEM_AGENT", "MEM_SESSION", "PI_SESSION_ID", "PI_SUBAGENT_PARENT_SESSION", "PI_CODING_AGENT", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"];
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !IDENTITY_ENV.includes(k)));
 const cliWith = (env: NodeJS.ProcessEnv, cwd: string, ...args: string[]) =>
-  spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI, ...args], { cwd, encoding: "utf8", env: { ...process.env, CODE_HYGIENE_LOG: scratchLog(), ...env } });
+  spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI, ...args], { cwd, encoding: "utf8", env: { ...cleanEnv(), CODE_HYGIENE_LOG: scratchLog(), ...env } });
 const cli = (cwd: string, ...args: string[]) => cliWith({}, cwd, ...args);
 const logLines = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
@@ -371,7 +373,7 @@ describe("run log", () => {
     assert.equal(r.stdout, "");
     const [line] = logLines(log);
     assert.equal(line.source, "memory-gate");
-    assert.equal(line.mode, "full");
+    assert.equal(line.mode, null);
     assert.equal(line.exit, 1);
     assert.equal(line.findings, null);
     assert.equal(line.agent, "tester");
@@ -383,6 +385,7 @@ describe("run log", () => {
     assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--exit", "1").status, 2);
     assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--source", "x", "--exit", "one").status, 2);
     assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--source", "x", "--exit", "1", "--bogus", "y").status, 2);
+    assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir, "record", "--exit", "1", "--source", "--x").status, 2);
     assert.equal(existsSync(log), false);
   });
 
@@ -412,5 +415,59 @@ describe("run log", () => {
     delete env.CODE_HYGIENE_LOG;
     spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI], { cwd: dir, encoding: "utf8", env });
     assert.equal(logLines(join(home, "code-hygiene", "runs.jsonl")).length, 1);
+  });
+
+  it("in Pi names the harness, its own session over an inherited MEM_SESSION, and a subagent's parent", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const log = scratchLog();
+    cliWith({ CODE_HYGIENE_LOG: log, MEM_AGENT: "boss", PI_CODING_AGENT: "true", PI_SESSION_ID: "child-1", PI_SUBAGENT_PARENT_SESSION: "parent-1", MEM_SESSION: "inherited" }, dir);
+    const [line] = logLines(log);
+    assert.deepEqual([line.harness, line.agent, line.session, line.parent], ["pi", "boss", "child-1", "parent-1"]);
+  });
+
+  it("in Claude Code takes the session from MEM_SESSION first, even when started from Pi", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const log = scratchLog();
+    cliWith({ CODE_HYGIENE_LOG: log, CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "c-1", MEM_SESSION: "S9", PI_CODING_AGENT: "true", PI_SESSION_ID: "from-pi" }, dir);
+    cliWith({ CODE_HYGIENE_LOG: log, CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "c-1" }, dir);
+    const [first, second] = logLines(log);
+    assert.deepEqual([first.harness, first.session, first.parent], ["claude", "S9", null]);
+    assert.equal(second.session, "c-1");
+  });
+
+  it("a setup error has no findings count", () => {
+    const dir = mkdtempSync(join(tmpdir(), "code-hygiene-nogit-"));
+    const log = scratchLog();
+    assert.equal(cliWith({ CODE_HYGIENE_LOG: log }, dir).status, 2);
+    const [line] = logLines(log);
+    assert.equal(line.exit, 2);
+    assert.equal(line.findings, null);
+  });
+
+  it("a deleted working folder still gives the setup error exit, with one error line", () => {
+    const parent = mkdtempSync(join(tmpdir(), "code-hygiene-gone-"));
+    const gone = join(parent, "gone");
+    mkdirSync(gone);
+    const log = scratchLog();
+    const r = spawnSync("/bin/sh", ["-c", `cd "$1" && rmdir "$1" && exec "$2" --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$3"`, "sh", gone, process.execPath, CLI], { encoding: "utf8", env: { ...cleanEnv(), CODE_HYGIENE_LOG: log } });
+    assert.equal(r.status, 2, r.stderr);
+    assert.equal(r.stderr, "");
+  });
+
+  it("ignores a relative CODE_HYGIENE_LOG or XDG_STATE_HOME, so the log never lands in the checked repo", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const home = mkdtempSync(join(tmpdir(), "code-hygiene-home-"));
+    cliWith({ CODE_HYGIENE_LOG: "runs.jsonl", HOME: home, XDG_STATE_HOME: "" }, dir);
+    cliWith({ CODE_HYGIENE_LOG: "", HOME: home, XDG_STATE_HOME: "rel" }, dir);
+    assert.equal(git(dir, "status", "--porcelain"), "");
+    assert.equal(logLines(join(home, ".local", "state", "code-hygiene", "runs.jsonl")).length, 2);
+  });
+
+  it("keeps the log readable only by its owner", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    const state = mkdtempSync(join(tmpdir(), "code-hygiene-home-"));
+    cliWith({ CODE_HYGIENE_LOG: "", XDG_STATE_HOME: state }, dir);
+    assert.equal(statSync(join(state, "code-hygiene")).mode & 0o777, 0o700);
+    assert.equal(statSync(join(state, "code-hygiene", "runs.jsonl")).mode & 0o777, 0o600);
   });
 });

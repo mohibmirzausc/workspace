@@ -26,10 +26,14 @@ The two change modes never fail on old code, so they work in repos that have old
 
 ## Run log
 
-Each run adds one JSON line to `~/.local/state/code-hygiene/runs.jsonl` (under `$XDG_STATE_HOME` if set), so we can see which agents use the tool: `time`, `source`, `mode`, `base`, `exit`, `findings`, `cwd`, `agent` and `session` (from `MEM_AGENT` and `MEM_SESSION`, else `null`).
+Each check run adds one JSON line to `~/.local/state/code-hygiene/runs.jsonl` (under `$XDG_STATE_HOME` if it is an absolute path), so we can see which agents use the tool. `--help` and usage errors are not logged. Fields:
 
-- A repo gate that calls jscpd and ast-grep itself adds its line with `code-hygiene record --source <gate name> --exit <code>` (`findings` is then `null`).
-- `CODE_HYGIENE_LOG=<path>` writes elsewhere; `CODE_HYGIENE_LOG=off` writes nothing.
+- `time`, `source` (`code-hygiene`, or the gate name), `mode` and `base`, `exit`, `findings` (`null` on a setup error), `cwd`.
+- `harness` (`claude` when `CLAUDECODE` is set, else `pi` when `PI_CODING_AGENT` is set), `agent` (`MEM_AGENT`), `session` (Claude: `MEM_SESSION`, else `CLAUDE_CODE_SESSION_ID`; Pi: `PI_SESSION_ID`, else `MEM_SESSION`), `parent` (`PI_SUBAGENT_PARENT_SESSION`, for a Pi subagent). A Pi subagent inherits its parent's `MEM_AGENT`; `session` and `parent` tell them apart.
+
+- A repo gate that calls jscpd and ast-grep itself adds its line with `code-hygiene record --source <gate name> --exit <code>` (`mode` and `findings` are then `null`).
+- `CODE_HYGIENE_LOG=<absolute path>` writes elsewhere; `CODE_HYGIENE_LOG=off` writes nothing. Relative paths are ignored, so the log never lands in the checked repo.
+- The folder is created `0700` and the file `0600`.
 - A log that cannot be written never changes the result or the output.
 
 ## What the repo layer may configure
