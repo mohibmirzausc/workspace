@@ -816,6 +816,15 @@ in
     };
   };
 
+  launchd.user.agents.linearmouse = {
+    serviceConfig = {
+      ProgramArguments = [ "/usr/bin/open" "-a" "LinearMouse" ];
+      RunAtLoad = true;
+      StandardOutPath = "${home}/Library/Logs/linearmouse-launch.log";
+      StandardErrorPath = "${home}/Library/Logs/linearmouse-launch.log";
+    };
+  };
+
   # JankyBorders -- coloured border on the focused window. See
   # programs/borders.nix for why this rather than OmniWM's own [borders]
   # (short version: OmniWM draws entirely outside the window frame; this
