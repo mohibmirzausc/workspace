@@ -602,6 +602,79 @@ describe("test files in the global copy check", () => {
   });
 });
 
+describe("folders a repo tells code-hygiene to skip", () => {
+  const skipEvidence = '{ "ignore": ["agents/*/evidence"] }\n';
+
+  it("--base skips rule hits in an ignored folder, also in dot folders and untracked files", () => {
+    const dir = repo({ "src/a.ts": "export const a = 1;\n", ".code-hygiene.json": skipEvidence });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "agents/x/evidence/run.mjs": 'eval("1");\n', "agents/x/evidence/.raw/run.ts": 'eval("1");\n', "src/b.ts": 'eval("1");\n' });
+    git(dir, "add", "agents/x/evidence/run.mjs", "src/b.ts");
+    git(dir, "commit", "-q", "-m", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.deepEqual(r.findings.map((f) => f.file), ["src/b.ts"]);
+  });
+
+  it("full mode skips rule hits and copies in an ignored folder", () => {
+    const dir = repo({
+      "agents/x/evidence/run.ts": 'eval("1");\n',
+      "agents/x/evidence/.raw/run.ts": 'eval("1");\n',
+      "agents/x/evidence/a.ts": helper("topWords"),
+      "agents/x/evidence/b.ts": helper("topTerms"),
+      "src/b.ts": 'eval("1");\n',
+      ".code-hygiene.json": skipEvidence,
+    });
+    const r = runHygiene({ cwd: dir });
+    assert.deepEqual(r.findings.map((f) => f.file), ["src/b.ts"]);
+    assert.doesNotMatch(r.notes.join("\n"), /^copy: |^jscpd: |evidence/m);
+  });
+
+  it("matches a folder entry with or without a trailing /** and a single file, in every mode", () => {
+    for (const entry of ["agents/*/evidence/**", "agents/*/evidence/", "agents/x/evidence/.raw/run.ts"]) {
+      const dir = repo({ "src/a.ts": "export const a = 1;\n", ".code-hygiene.json": JSON.stringify({ ignore: [entry] }) });
+      git(dir, "switch", "-q", "-c", "topic");
+      write(dir, { "agents/x/evidence/.raw/run.ts": 'eval("1");\n' });
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "topic");
+      for (const mode of ["full", "base"] as const) {
+        const r = runHygiene({ cwd: dir, mode, base: "main" });
+        assert.deepEqual([r.errors, r.findings], [[], []], `${entry} ${mode}`);
+      }
+    }
+  });
+
+  it("does not hand ignored files to ast-grep at all, so a big ignored folder costs no time", () => {
+    const realSg = execFileSync("sh", ["-c", "command -v ast-grep"], { encoding: "utf8" }).trim();
+    const bin = mkdtempSync(join(tmpdir(), "code-hygiene-sg-"));
+    writeFileSync(join(bin, "ast-grep"), `#!/bin/sh\necho "$*" >> ${bin}/calls\nexec ${realSg} "$@"\n`);
+    chmodSync(join(bin, "ast-grep"), 0o755);
+    const dir = repo({ "src/a.ts": "export const a = 1;\n", ".code-hygiene.json": skipEvidence });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "agents/x/evidence/run.ts": 'eval("1");\n', "src/b.ts": "export const b = 1;\n" });
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+    runHygiene({ cwd: dir, mode: "base", base: "main", env });
+    runHygiene({ cwd: dir, env });
+    const calls = readFileSync(join(bin, "calls"), "utf8").split("\n").filter((l) => l.startsWith("scan"));
+    assert.ok(calls.some((l) => l.endsWith("-- src/b.ts")), calls.join("\n"));
+    assert.ok(!calls.some((l) => l.includes("agents/x/evidence/run.ts")), calls.join("\n"));
+    assert.ok(calls.some((l) => l.includes("--globs !agents/*/evidence -- .")), calls.join("\n"));
+  });
+
+  it("does not give qlty files in an ignored folder", () => {
+    const out = mkdtempSync(join(tmpdir(), "code-hygiene-probe-"));
+    const qlty = fakeQlty(`find . -type f -not -path './.git/*' -not -path './.qlty/*' | sort > ${out}/files`);
+    runHygiene({ cwd: repo({ "src/a.ts": helper("topWords"), "agents/x/evidence/b.ts": helper("topTerms"), ".code-hygiene.json": skipEvidence }), env: { ...process.env, CODE_HYGIENE_QLTY: qlty } });
+    assert.deepEqual(readFileSync(join(out, "files"), "utf8").trim().split("\n"), ["./src/a.ts"]);
+  });
+
+  it("refuses entries that are not plain relative paths or globs", () => {
+    for (const ignore of ["agents", [1], ["!src"], ["/etc"], ["../x"], ["a/../b"], ["a,b"], [""]]) {
+      const dir = repo({ "src/a.ts": "export const a = 1;\n", ".code-hygiene.json": JSON.stringify({ ignore }) });
+      assert.match(runHygiene({ cwd: dir }).errors.join("\n"), /\.code-hygiene\.json: "ignore" must be a list of relative paths or globs/, JSON.stringify(ignore));
+    }
+  });
+});
+
 describe("text report", () => {
   it("prints control characters in file names and notes as escapes", () => {
     const text = formatReport({

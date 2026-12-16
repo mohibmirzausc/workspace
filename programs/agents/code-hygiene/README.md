@@ -68,7 +68,15 @@ Add `.code-hygiene.json` to the repo root:
 { "disable": ["no-eval"] }
 ```
 
-`"duplicates"` in the list switches off jscpd, and `"smells"` switches off qlty. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
+`"duplicates"` in the list switches off jscpd, and `"smells"` switches off qlty.
+
+To skip whole folders or files (records, evidence, vendored copies that are committed on purpose), list them under `ignore`:
+
+```json
+{ "ignore": ["agents/*/evidence"] }
+```
+
+An entry is a path or glob relative to the repo root. A file is skipped when it or any folder above it matches an entry, so a folder entry covers everything below it, dot folders included; a trailing `/` or `/**` is optional. Skipped files get no rule check, no copy check and no smells, and `--staged`/`--base` do not pass them to ast-grep at all, which keeps a repo with thousands of such files fast. Entries starting with `!` or `/`, containing `..` or a comma are refused. Use `ignore` for content that is not code someone maintains; do not use it to make a finding go away. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
 
 ## Adding a rule
 
