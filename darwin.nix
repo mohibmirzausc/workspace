@@ -328,7 +328,7 @@ in
       install -m 0644 -o root -g wheel ${managedSettings} "$claudeManagedFile"
       install -m 0644 -o root -g wheel ${managedMarker} "$claudeManagedMarker"
     else
-      echo "warning: $claudeManagedFile exists and was not installed by this configuration, so the probe PreToolUse hook was NOT installed. To fix: move that file aside and switch again (this configuration then owns the file), or add the PreToolUse entry from ${managedSettings} to it by hand." >&2
+      echo "warning: $claudeManagedFile exists and was not installed by this configuration, so the probe and guard PreToolUse hooks were NOT installed. To fix: move that file aside and switch again (this configuration then owns the file), or add the PreToolUse entries from ${managedSettings} to it by hand." >&2
     fi
   '';
 

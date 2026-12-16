@@ -726,7 +726,9 @@ const userSettings = JSON.parse(readFileSync(join(claudeDir, "settings.json"), "
 const managedSettingsTemplate = readFileSync(join(claudeDir, "managed-settings.json"), "utf8");
 const managedSettings = JSON.parse(managedSettingsTemplate) as { hooks: { PreToolUse: HookEntry[] } };
 const storeScriptPath = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-mem-pre-tool-use.sh";
-const builtManagedSettings = JSON.parse(managedSettingsTemplate.replaceAll("@memPreToolUseScript@", storeScriptPath)) as { hooks: { PreToolUse: HookEntry[] } };
+const guardsStorePath = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source";
+const builtManagedSettings = JSON.parse(managedSettingsTemplate.replaceAll("@memPreToolUseScript@", storeScriptPath).replaceAll("@claudeGuardsStore@", guardsStorePath)) as { hooks: { PreToolUse: HookEntry[] } };
+const guardCommand = (name: string) => `node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "${guardsStorePath}/programs/claude/hooks/${name}"`;
 const settingsCommand = managedSettings.hooks.PreToolUse[0].hooks[0].command;
 
 function runSettingsCommand(stdin: string, fakeMem: string, startupEnv: Record<string, string>) {
@@ -746,10 +748,11 @@ function runSettingsCommand(stdin: string, fakeMem: string, startupEnv: Record<s
 test("the user settings no longer carry the probe wrapper entry", () => {
   const commands = userSettings.hooks.PreToolUse.flatMap((entry) => entry.hooks.map((hook) => hook.command));
   assert.deepEqual(commands.filter((command) => command.includes("mem-pre-tool-use")), []);
-  assert.equal(commands.length, 5);
+  assert.deepEqual(commands.filter((command) => /no-comments|secret-files|permission-gate/.test(command)), []);
+  assert.equal(commands.length, 2);
 });
 
-test("the managed settings parse and hold only the probe wrapper PreToolUse entry", () => {
+test("the managed settings parse and hold the probe wrapper and the three guard PreToolUse entries", () => {
   assert.deepEqual(Object.keys(managedSettings), ["hooks"]);
   assert.deepEqual(Object.keys(managedSettings.hooks), ["PreToolUse"]);
   assert.deepEqual(builtManagedSettings, {
@@ -758,6 +761,18 @@ test("the managed settings parse and hold only the probe wrapper PreToolUse entr
         {
           matcher: "^(?!SubagentHandback$)",
           hooks: [{ type: "command", command: `/bin/bash -p ${storeScriptPath}`, timeout: 30, onFailure: "block" }],
+        },
+        {
+          matcher: "Edit|Write|MultiEdit",
+          hooks: [{ type: "command", command: guardCommand("no-comments.ts") }],
+        },
+        {
+          matcher: "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
+          hooks: [{ type: "command", command: guardCommand("secret-files.ts"), timeout: 10 }],
+        },
+        {
+          matcher: "Bash",
+          hooks: [{ type: "command", command: guardCommand("permission-gate.ts") }],
         },
       ],
     },
