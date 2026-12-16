@@ -49,7 +49,7 @@ code-hygiene runs in repos that other people wrote, so it does not trust their c
 
 ### Rust test modules
 
-Rust keeps unit tests inside source files, so no file name rule can skip them. code-hygiene treats the item after a `#[cfg(test)]` line (found by counting braces) as test code: in full mode a copy is not noted when both sides are in tests, `--base` does not report a copy whose added side is in a test, and smells there are not noted. A copy from test code into normal code is still reported. In `database-replication` this removed 783 of 940 Rust copies, all between test modules. The duplicated-lines percentage still comes from jscpd and includes test copies, so a repo `threshold` counts them.
+Rust keeps unit tests inside source files, so no file name rule can skip them. code-hygiene treats the item that a `#[cfg(test)]` attribute starts (a module, function or `use`, also on the same line) as test code. It finds the end by counting braces, after removing strings, chars, raw strings and `//` comments; if the item never closes, nothing in that file counts as test code, so a parsing mistake reports more, not less. A copy or smell counts as test code only when it lies completely inside such an item. in full mode a copy is not noted when both sides are in tests, `--base` does not report a copy whose added side is in a test, and smells there are not noted. A copy from test code into normal code is still reported. In `database-replication` this removed 783 of 940 Rust copies, all between test modules. The duplicated-lines percentage still comes from jscpd and includes test copies, so a repo `threshold` counts them; a threshold failure therefore lists every copy and says how many are between Rust test modules.
 
 ## Structure notes (qlty)
 

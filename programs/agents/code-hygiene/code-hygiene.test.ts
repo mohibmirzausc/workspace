@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
-import { addedLines, formatReport, runHygiene } from "./code-hygiene.ts";
+import { addedLines, formatReport, runHygiene, rustTestRegions } from "./code-hygiene.ts";
 
 const CLI = join(import.meta.dirname, "code-hygiene.ts");
 const scratchLog = () => join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "runs.jsonl");
@@ -745,6 +745,53 @@ ${body.replace(/^/gm, "    ")}
     const r = runHygiene({ cwd: dir });
     assert.deepEqual(copyFiles(r), []);
     assert.doesNotMatch(r.notes.join("\n"), /^jscpd: /m);
+  });
+
+  it("never lets a Rust test item swallow the normal code after it", () => {
+    const heads: Record<string, string> = {
+      oneLineMod: "#[cfg(test)] mod tests;\n",
+      oneLineUse: "#[cfg(test)] use std::fmt;\n",
+      charBrace: "#[cfg(test)]\nmod tests {\n    fn t() { assert_eq!('{', '{'); }\n}\n",
+      strBrace: '#[cfg(test)]\nmod tests {\n    fn t() { let _s = "{"; }\n}\n',
+      rawStrBrace: '#[cfg(test)]\nmod tests {\n    fn t() { let _s = r#"{"#; }\n}\n',
+      commentBrace: "#[cfg(test)]\nmod tests {\n    fn t() {}\n    // {\n}\n",
+      unclosed: "#[cfg(test)]\nmod tests {\n    fn t() {\n",
+    };
+    for (const [name, head] of Object.entries(heads)) {
+      const dir = repo({ "src/a.rs": rs("top_words") });
+      git(dir, "switch", "-q", "-c", "topic");
+      write(dir, { "src/n.rs": `${head}\n${rs("top_terms")}` });
+      git(dir, "add", "-A");
+      git(dir, "commit", "-q", "-m", "topic");
+      const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+      assert.deepEqual(r.findings.filter((f) => f.id === "duplicate").map((f) => f.file), ["src/n.rs"], name);
+    }
+  });
+
+  it("treats a one-line #[cfg(test)] mod tests { as a test module", () => {
+    const oneLine = (body: string) => `pub fn lib() -> u8 {\n    1\n}\n\n#[cfg(test)] mod tests {\n    use super::*;\n\n${body.replace(/^/gm, "    ")}\n}\n`;
+    assert.deepEqual(copyFiles(runHygiene({ cwd: repo({ "src/a.rs": oneLine(rs("top_words")), "src/b.rs": oneLine(rs("top_terms")) }) })), []);
+  });
+
+  it("ignores braces in strings, chars, raw strings and comments inside a test module", () => {
+    for (const line of ['let _s = "}";', "let _c = '}';", 'let _r = r#"}"#;', 'let _q = r#"say "}" now"#;', "// }", 'let _e = "\\"}";']) {
+      const lines = ["#[cfg(test)]", "mod tests {", "    fn t() {", `        ${line}`, "    }", "}", "pub fn real() {}"];
+      assert.deepEqual(rustTestRegions(lines), [[1, 6]], line);
+    }
+  });
+
+  it("scans a file full of #[cfg(test)] lines in linear time", () => {
+    const lines = [...Array(30000).fill("#[cfg(test)]"), ...rs("top_words").split("\n")];
+    const start = Date.now();
+    assert.deepEqual(rustTestRegions(lines), [[1, 30011]]);
+    assert.ok(Date.now() - start < 2000, `${Date.now() - start} ms`);
+  });
+
+  it("a threshold failure lists the copies it counted, also those between Rust tests", () => {
+    const dir = repo({ "src/a.rs": inTests(rs("top_words")), "src/b.rs": inTests(rs("top_terms")), ".jscpd.json": '{ "formatsExts": { "rust": ["rs"] }, "ignore": ["**/.git/**"], "threshold": 1 }\n' });
+    const r = runHygiene({ cwd: dir });
+    assert.match(r.findings.map((f) => f.message).join("\n"), /^1 copies \(1 between Rust test modules\), /m);
+    assert.equal(copyFiles(r).length, 1);
   });
 
   it("applies the Rust test rule only to .rs files", () => {
