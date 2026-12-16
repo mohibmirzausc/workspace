@@ -129,8 +129,8 @@ function readRepoConfig(root: string): { disabled: Set<string>; base?: string } 
   const disable = data.disable ?? [];
   if (!Array.isArray(disable) || !disable.every((x) => typeof x === "string")) throw new SetupError(`${OPT_OUT_FILE}: "disable" must be a list of rule ids`);
   const base = data.base;
-  if (base !== undefined && (typeof base !== "string" || !REF_NAME.test(base) || base.includes(".."))) {
-    throw new SetupError(`${OPT_OUT_FILE}: "base" must be a branch or ref name such as "origin/develop"`);
+  if (base !== undefined && (typeof base !== "string" || !REF_NAME.test(base) || base.includes("..") || base.endsWith("HEAD"))) {
+    throw new SetupError(`${OPT_OUT_FILE}: "base" must be a branch or ref name such as "origin/develop", not HEAD`);
   }
   return { disabled: new Set(disable), base };
 }
@@ -234,7 +234,7 @@ function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, global
   }
 }
 
-function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv): Ranges {
+function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Ranges {
   if (mode === "staged") {
     const staged = git(["diff", "--cached", "--name-only", "-z"], root, env).split("\0").filter(Boolean);
     const unstaged = new Set(git(["diff", "--name-only", "-z"], root, env).split("\0").filter(Boolean));
@@ -244,7 +244,9 @@ function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.Proces
   }
   const mb = run("git", ["merge-base", "--end-of-options", ref, "HEAD"], root, env);
   if (mb.status !== 0) throw new SetupError(`git merge-base ${ref} HEAD failed: ${mb.stderr.trim() || "no common commit"}`);
-  const ranges = addedLines(git([...GIT_DIFF, mb.stdout.trim()], root, env));
+  const mergeBase = mb.stdout.trim();
+  if (mergeBase === git(["rev-parse", "HEAD"], root, env).trim()) notes.push(`base ${ref} is at HEAD: only uncommitted lines were checked`);
+  const ranges = addedLines(git([...GIT_DIFF, mergeBase], root, env));
   for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"], root, env).split("\0").filter(Boolean)) ranges.set(f, [WHOLE_FILE]);
   return ranges;
 }
@@ -264,13 +266,14 @@ export function runHygiene(opts: Options): Report {
   const mode = opts.mode ?? "full";
   const globalDir = opts.globalDir ?? GLOBAL_DIR;
   const notes: string[] = [];
+  let base: string | undefined;
   try {
     const top = run("git", ["rev-parse", "--show-toplevel"], opts.cwd, env);
     if (top.status !== 0) throw new SetupError(`${opts.cwd} is not inside a git repository`);
     const root = top.stdout.trim();
     const { disabled, base: repoBase } = readRepoConfig(root);
-    const base = opts.base ?? repoBase ?? DEFAULT_BASE;
-    const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env);
+    base = opts.base ?? repoBase ?? DEFAULT_BASE;
+    const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
     const files = ranges ? [...ranges.keys()].filter((f) => existsSync(join(root, f))) : undefined;
     const repoSg = join(root, "sgconfig.yml");
     if (existsSync(repoSg)) checkRepoSgconfig(repoSg);
@@ -288,16 +291,18 @@ export function runHygiene(opts: Options): Report {
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
     return mode === "base" ? { findings: sorted, errors: [], notes, base } : { findings: sorted, errors: [], notes };
   } catch (e) {
-    if (e instanceof SetupError) return { findings: [], errors: [e.message], notes };
+    if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
   }
 }
 
+const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+
 export function formatReport(r: Report): string {
   const lines = [
     ...r.errors.map((e) => `error: ${e}`),
-    ...r.findings.map((f) => `${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`),
-    ...r.notes.map((n) => `note: ${n}`),
+    ...r.findings.map((f) => printable(`${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`)),
+    ...r.notes.map((n) => `note: ${printable(n)}`),
   ];
   if (r.findings.length && !r.errors.length) lines.push(HOW_TO_REACT);
   return lines.join("\n");
