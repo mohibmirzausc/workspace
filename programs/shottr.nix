@@ -22,15 +22,5 @@
         "31" = { enabled = false; };  # Copy selected area to clipboard (⌃⌘⇧4)
       };
     };
-
-    # Shottr capture hotkeys. Values are the KeyboardShortcuts library's carbon
-    # encoding: carbonModifiers 768 = ⌘⇧, 6400 = ⌃⌥⌘. Carbon key codes:
-    # 19=2, 20=3, 21=4, 31=O.
-    "cc.ffitch.shottr" = {
-      "KeyboardShortcuts_fullscreen" = ''{"carbonKeyCode":20,"carbonModifiers":768}'';  # ⌘⇧3
-      "KeyboardShortcuts_area" = ''{"carbonKeyCode":21,"carbonModifiers":768}'';         # ⌘⇧4
-      "KeyboardShortcuts_scrolling" = ''{"carbonKeyCode":19,"carbonModifiers":768}'';    # ⌘⇧2
-      "KeyboardShortcuts_ocr" = ''{"carbonKeyCode":31,"carbonModifiers":6400}'';         # ⌃⌥⌘O
-    };
   };
 }
