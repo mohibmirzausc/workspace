@@ -1,12 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, extname, isAbsolute, join, relative } from "node:path";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
 export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; file: string; line: number; endLine?: number; other?: Place; message: string };
-export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; smells?: number };
 export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string };
 
 type Ranges = Map<string, [number, number][]>;
@@ -18,6 +18,12 @@ const OPT_OUT_FILE = ".code-hygiene.json";
 const OPT_OUT_KEYS = new Set(["disable", "base"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const COPY_NOTES_MAX = 50;
+const SMELL_NOTES_MAX = 50;
+const SMELL_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".py", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
+const SMELL_FILE_MAX = 1024 * 1024;
+const SMELL_TOTAL_MAX = 256 * 1024 * 1024;
+const NO_NETWORK = "(version 1)(allow default)(deny network*)";
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const JSCPD_KEYS = new Set(["path", "pattern", "ignore", "format", "formatsExts", "minTokens", "minLines", "maxLines", "maxSize", "threshold", "mode", "gitignore", "absolute", "ignorePattern", "noSymlinks", "skipLocal", "reporters", "silent", "output"]);
 const JSCPD_LIMITS = { maxLines: 100000, maxSize: "10mb" };
 const FILE_BATCH = 400;
@@ -88,6 +94,8 @@ export function addedLines(diff: string): Ranges {
 
 const touches = (ranges: Ranges, file: string, start: number, end: number) =>
   (ranges.get(file) ?? []).some(([a, b]) => a <= end && start <= b);
+const covers = (ranges: Ranges, file: string, start: number, end: number) =>
+  (ranges.get(file) ?? []).some(([a, b]) => a <= start && end <= b);
 
 class SetupError extends Error {}
 
@@ -184,7 +192,10 @@ function jscpdSettings(root: string, globalDir: string): { settings: Record<stri
   return { settings, label: ".jscpd.json" };
 }
 
-function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, globalDir: string, env: NodeJS.ProcessEnv, notes: string[], base: string): Finding[] {
+type JscpdReport = { duplicates: Clone[]; statistics: { total: { percentage: number; clones: number }; formats?: Record<string, { sources?: Record<string, unknown> }> } };
+type CopyScan = { report?: JscpdReport; settings: Record<string, unknown>; label: string };
+
+function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv): CopyScan {
   const { settings, label } = jscpdSettings(root, globalDir);
   const out = mkdtempSync(join(tmpdir(), "code-hygiene-jscpd-"));
   try {
@@ -200,38 +211,172 @@ function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, global
     const reportPath = join(out, "jscpd-report.json");
     if (!existsSync(reportPath)) {
       if (r.status !== 0) throw new SetupError(`jscpd failed (exit ${r.status}): ${(r.stderr || r.stdout).trim().split("\n").slice(-3).join(" ")}`);
-      return [];
+      return { settings, label };
     }
-    const report = JSON.parse(readFileSync(reportPath, "utf8")) as { duplicates: Clone[]; statistics: { total: { percentage: number; clones: number } } };
-    const rel = (name: string) => (isAbsolute(name) ? relative(root, name) : name);
-    if (mode === "full") {
-      const { percentage, clones } = report.statistics.total;
-      const threshold = typeof settings.threshold === "number" ? settings.threshold : undefined;
-      if (threshold !== undefined && percentage > threshold) {
-        notes.push(...copyNotes(report.duplicates, rel));
-        return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${clones} copies, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base ${base} to see the copies your change added.` }];
-      }
-      if (clones > 0) {
-        const n = `${clones} ${clones === 1 ? "copy" : "copies"} (${percentage}% duplicated lines)`;
-        notes.push(threshold === undefined ? `jscpd: ${n}; no threshold set. Run code-hygiene --base ${base} to see copies your change added.` : `jscpd: ${n}, within the threshold of ${threshold}%`);
-        notes.push(...copyNotes(report.duplicates, rel));
-      }
-      return [];
-    }
-    const findings: Finding[] = [];
-    for (const c of report.duplicates) {
-      const sides: Place[] = [c.firstFile, c.secondFile].map((s) => ({ file: rel(s.name), start: s.start, end: s.end }));
-      for (const [i, side] of sides.entries()) {
-        if (!ranges || !touches(ranges, side.file, side.start, side.end)) continue;
-        const other = sides[1 - i]!;
-        findings.push({ layer: "duplicates", id: "duplicate", file: side.file, line: side.start, endLine: side.end, other, message: `lines ${side.start}-${side.end} copy ${other.file}:${other.start}-${other.end}; reuse it or share one helper` });
-        break;
-      }
-    }
-    return findings;
+    return { report: JSON.parse(readFileSync(reportPath, "utf8")) as JscpdReport, settings, label };
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
+}
+
+const relTo = (root: string) => (name: string) => (isAbsolute(name) ? relative(root, name) : name.replace(/^\.\//, ""));
+
+function duplicates(scan: CopyScan, root: string, mode: Mode, ranges: Ranges | undefined, notes: string[], base: string): Finding[] {
+  const { report, settings, label } = scan;
+  if (!report) return [];
+  const rel = relTo(root);
+  if (mode === "full") {
+    const { percentage, clones } = report.statistics.total;
+    const threshold = typeof settings.threshold === "number" ? settings.threshold : undefined;
+    if (threshold !== undefined && percentage > threshold) {
+      notes.push(...copyNotes(report.duplicates, rel));
+      return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${clones} copies, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base ${base} to see the copies your change added.` }];
+    }
+    if (clones > 0) {
+      const n = `${clones} ${clones === 1 ? "copy" : "copies"} (${percentage}% duplicated lines)`;
+      notes.push(threshold === undefined ? `jscpd: ${n}; no threshold set. Run code-hygiene --base ${base} to see copies your change added.` : `jscpd: ${n}, within the threshold of ${threshold}%`);
+      notes.push(...copyNotes(report.duplicates, rel));
+    }
+    return [];
+  }
+  const findings: Finding[] = [];
+  for (const c of report.duplicates) {
+    const sides: Place[] = [c.firstFile, c.secondFile].map((s) => ({ file: rel(s.name), start: s.start, end: s.end }));
+    for (const [i, side] of sides.entries()) {
+      if (!ranges || !touches(ranges, side.file, side.start, side.end)) continue;
+      const other = sides[1 - i]!;
+      findings.push({ layer: "duplicates", id: "duplicate", file: side.file, line: side.start, endLine: side.end, other, message: `lines ${side.start}-${side.end} copy ${other.file}:${other.start}-${other.end}; reuse it or share one helper` });
+      break;
+    }
+  }
+  return findings;
+}
+
+type Smell = { id: string; file: string; start: number; end: number; message: string; other?: Place };
+type SarifLocation = { physicalLocation?: { artifactLocation?: { uri?: string }; region?: { startLine?: number; endLine?: number } } };
+type Sarif = { runs?: { results?: { ruleId?: string; message?: { text?: string }; locations?: SarifLocation[]; relatedLocations?: SarifLocation[] }[] }[] };
+
+const decodeUri = (uri: string) => {
+  try {
+    return decodeURIComponent(uri);
+  } catch {
+    return uri;
+  }
+};
+
+function sarifPlace(loc: SarifLocation | undefined): Place | undefined {
+  const uri = loc?.physicalLocation?.artifactLocation?.uri;
+  const start = loc?.physicalLocation?.region?.startLine;
+  if (!uri || !start) return undefined;
+  return { file: decodeUri(uri), start, end: loc?.physicalLocation?.region?.endLine ?? start };
+}
+
+function smellCandidates(root: string, scan: CopyScan, env: NodeJS.ProcessEnv): { file: string; size: number }[] {
+  const tracked = new Set(git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, env).split("\0").filter(Boolean));
+  const rel = relTo(root);
+  const scanned = Object.values(scan.report?.statistics.formats ?? {}).flatMap((f) => Object.keys(f.sources ?? {}).map(rel));
+  return [...new Set(scanned)]
+    .filter((f) => tracked.has(f) && SMELL_EXTS.has(extname(f)))
+    .flatMap((f) => {
+      const st = lstatSync(join(root, f), { throwIfNoEntry: false });
+      return st?.isFile() && st.size <= SMELL_FILE_MAX ? [{ file: f, size: st.size }] : [];
+    })
+    .sort((a, b) => a.file.localeCompare(b.file));
+}
+
+function runQlty(qlty: string, files: string[], root: string, git: string): Smell[] | string {
+  const work = mkdtempSync(join(tmpdir(), "code-hygiene-qlty-"));
+  try {
+    const tree = join(work, "tree");
+    for (const f of files) {
+      mkdirSync(dirname(join(tree, f)), { recursive: true });
+      copyFileSync(join(root, f), join(tree, f), constants.COPYFILE_FICLONE);
+    }
+    mkdirSync(join(tree, ".qlty"), { recursive: true });
+    writeFileSync(join(tree, ".qlty", "qlty.toml"), 'config_version = "0"\nexclude_patterns = []\n');
+    const home = join(work, "home");
+    mkdirSync(home);
+    const env = { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: work, QLTY_TELEMETRY: "off" };
+    const init = spawnSync(git, ["init", "-q"], { cwd: tree, env, encoding: "utf8" });
+    if (init.status !== 0) return `git init failed: ${(init.stderr || "").trim()}`;
+    const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, qlty, "smells", "--all", "--sarif", "--no-upgrade-check"], { cwd: tree, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
+    if (r.error) return `could not run qlty: ${r.error.message}`;
+    if (r.status === 71 && /sandbox_apply/.test(r.stderr ?? "")) return "this shell is already sandboxed, so qlty's no-network sandbox cannot start. Not a failure; nothing to do.";
+    if (r.status !== 0) return `qlty exited ${r.status}: ${(r.stderr || r.stdout).trim().split("\n").slice(-2).join(" ")}`;
+    const sarif = JSON.parse(r.stdout) as Sarif;
+    return (sarif.runs?.[0]?.results ?? []).flatMap((x) => {
+      const place = sarifPlace(x.locations?.[0]);
+      if (!x.ruleId || !place) return [];
+      const other = sarifPlace(x.relatedLocations?.[0]);
+      return [{ id: x.ruleId.replace(/^qlty:/, ""), ...place, message: x.message?.text ?? "", ...(other ? { other } : {}) }];
+    });
+  } catch (e) {
+    return `could not read qlty output: ${(e as Error).message}`;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+function onPath(cmd: string, env: NodeJS.ProcessEnv): string {
+  for (const dir of (env.PATH ?? "").split(":")) {
+    if (!isAbsolute(dir)) continue;
+    try {
+      accessSync(join(dir, cmd), constants.X_OK);
+      return join(dir, cmd);
+    } catch {}
+  }
+  return cmd;
+}
+
+function lineCount(path: string): number {
+  const text = readFileSync(path, "utf8");
+  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+}
+
+function keepSmell(x: Smell, ranges: Ranges | undefined, root: string): boolean {
+  if (x.id === "identical-code") return false;
+  if (!ranges) return true;
+  return x.id === "file-complexity" ? covers(ranges, x.file, 1, lineCount(join(root, x.file))) : touches(ranges, x.file, x.start, x.end);
+}
+
+function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopyScan, env: NodeJS.ProcessEnv, notes: string[]): number | undefined {
+  const notChecked = (why: string) => {
+    notes.push(`qlty smells not checked: ${why}`);
+    return undefined;
+  };
+  if (process.platform !== "darwin" || !existsSync(SANDBOX_EXEC)) return notChecked("qlty runs only inside the macOS no-network sandbox, which this machine does not have");
+  const qlty = env.CODE_HYGIENE_QLTY;
+  if (!qlty || !isAbsolute(qlty)) return notChecked("CODE_HYGIENE_QLTY is not set to an absolute path (the code-hygiene wrapper sets it)");
+  let candidates: { file: string; size: number }[];
+  try {
+    candidates = smellCandidates(root, scan(), env);
+  } catch (e) {
+    if (e instanceof SetupError) return notChecked(`could not list the files: ${e.message}`);
+    throw e;
+  }
+  const files = candidates.map((c) => c.file);
+  if (!files.length && !ranges) notes.push("qlty smells: no files in scope (the copy check's files in a language qlty reads)");
+  if (!files.length || (ranges && !files.some((f) => ranges.has(f)))) return 0;
+  const total = candidates.reduce((n, c) => n + c.size, 0);
+  if (total > SMELL_TOTAL_MAX) return notChecked(`${files.length} files, ${Math.round(total / 1048576)} MB in scope, over the ${SMELL_TOTAL_MAX / 1048576} MB limit`);
+  const result = runQlty(qlty, files, root, onPath("git", env));
+  if (typeof result === "string") return notChecked(result);
+  const given = new Set(files);
+  const kept = result
+    .filter((x) => given.has(x.file) && keepSmell(x, ranges, root))
+    .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
+  if (!kept.length) return 0;
+  if (!ranges) {
+    const byRule = new Map<string, number>();
+    for (const x of kept) byRule.set(x.id, (byRule.get(x.id) ?? 0) + 1);
+    const fileCount = new Set(kept.map((x) => x.file)).size;
+    const rules = [...byRule].sort(([a], [b]) => a.localeCompare(b)).map(([id, n]) => `${id} ${n}`).join(", ");
+    notes.push(`qlty smells: ${kept.length} in ${fileCount} ${fileCount === 1 ? "file" : "files"} (${rules})`);
+  }
+  const where = (x: Smell) => (x.other ? ` = ${x.other.file}:${x.other.start}-${x.other.end}` : "");
+  notes.push(...kept.slice(0, SMELL_NOTES_MAX).map((x) => `smell: ${x.file}:${x.start}-${x.end} [${x.id}] ${x.message}${where(x)}`));
+  if (kept.length > SMELL_NOTES_MAX) notes.push(`and ${kept.length - SMELL_NOTES_MAX} more smells`);
+  return kept.length;
 }
 
 function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Ranges {
@@ -285,11 +430,16 @@ export function runHygiene(opts: Options): Report {
       if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
       if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env));
     }
-    if (!disabled.has("duplicates")) findings.push(...duplicates(root, mode, ranges, globalDir, env, notes, base));
+    let scan: CopyScan | undefined;
+    if (!disabled.has("duplicates")) {
+      scan = scanCopies(root, globalDir, env);
+      findings.push(...duplicates(scan, root, mode, ranges, notes, base));
+    }
+    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env), env, notes);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
-    return mode === "base" ? { findings: sorted, errors: [], notes, base } : { findings: sorted, errors: [], notes };
+    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(smells === undefined ? {} : { smells }) };
   } catch (e) {
     if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
@@ -308,7 +458,7 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
-type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null };
+type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null };
 
 const absolute = (path: string | undefined) => (path && isAbsolute(path) ? path : undefined);
 
@@ -389,7 +539,7 @@ function main(argv: string[]): number {
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
   const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
-  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length });
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null });
   return exit;
 }
 
