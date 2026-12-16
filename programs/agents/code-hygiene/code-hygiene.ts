@@ -248,13 +248,49 @@ function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, ski
 }
 
 const RUST_TEST_ATTR = /^\s*#\[cfg\(test\)\]/;
-const rustCode = (line: string) => line.replace(/r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'/g, '""').replace(/\/\/.*$/, "");
+const RUST_RAW_STRING = /r(#*)"/y;
+const RUST_CHAR = /'(?:\\(?:x[0-9a-fA-F]{2}|.)|[^\\'])'/uy;
 
 function rustItemEnd(lines: string[], from: number, firstCol: number): number | undefined {
   let depth = 0;
+  let inString = false;
+  let rawHashes: string | undefined;
+  let comments = 0;
   for (let j = from; j < lines.length; j++) {
-    const code = rustCode(j === from ? lines[j]!.slice(firstCol) : lines[j]!);
-    for (const ch of code) {
+    const line = lines[j]!;
+    for (let k = j === from ? firstCol : 0; k < line.length; k++) {
+      const ch = line[k]!;
+      if (inString) {
+        if (rawHashes === undefined && ch === "\\") k++;
+        else if (ch === '"' && line.startsWith(rawHashes ?? "", k + 1)) inString = false;
+        continue;
+      }
+      if (comments > 0) {
+        if (line.startsWith("*/", k)) [comments, k] = [comments - 1, k + 1];
+        else if (line.startsWith("/*", k)) [comments, k] = [comments + 1, k + 1];
+        continue;
+      }
+      if (line.startsWith("//", k)) break;
+      if (line.startsWith("/*", k)) {
+        [comments, k] = [1, k + 1];
+        continue;
+      }
+      RUST_RAW_STRING.lastIndex = k;
+      const raw = RUST_RAW_STRING.exec(line);
+      if (raw) {
+        [inString, rawHashes, k] = [true, raw[1]!, k + raw[0].length - 1];
+        continue;
+      }
+      if (ch === '"') {
+        [inString, rawHashes] = [true, undefined];
+        continue;
+      }
+      if (ch === "'") {
+        RUST_CHAR.lastIndex = k;
+        const char = RUST_CHAR.exec(line);
+        if (char) k += char[0].length - 1;
+        continue;
+      }
       if (ch === ";" && depth === 0) return j;
       if (ch === "{") depth++;
       else if (ch === "}" && --depth === 0) return j;

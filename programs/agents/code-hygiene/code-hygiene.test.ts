@@ -803,6 +803,24 @@ ${body.replace(/^/gm, "    ")}
     }
   });
 
+  it("follows strings and comments that span lines inside a test module", () => {
+    const cases: Record<string, string[]> = {
+      multiLineString: ['let _b = b"{\\"error\\":{\\"code\\":403, \\', '    more\\"}}"', '    .to_vec();'],
+      multiLineRaw: ['let _r = r#"{', '  "a": "}"', '"#;'],
+      blockComment: ["/* {", "   { */"],
+      nestedBlockComment: ["/* outer /* inner { */ still comment { */"],
+      lifetimes: ["fn f<'a>(x: &'a str) -> &'static str { x; \"\" }"],
+      quoteChar: ["let _q = '\"'; let _b = '{';"],
+      escapedChars: ["let _e = '\\''; let _u = '\\u{7B}'; let _n = '\\n';"],
+      wideChar: ["let _w = '\u{1F600}'; let _x = '{';", "let _t = ('\u{1F600}','{');"],
+      byteRawString: ['let _y = br#"}"#;'],
+    };
+    for (const [name, body] of Object.entries(cases)) {
+      const lines = ["#[cfg(test)]", "mod tests {", "    fn t() {", ...body.map((l) => `        ${l}`), "    }", "}", "pub fn real() {}"];
+      assert.deepEqual(rustTestRegions(lines), [[1, lines.length - 1]], name);
+    }
+  });
+
   it("scans a file full of #[cfg(test)] lines in linear time", () => {
     const lines = [...Array(30000).fill("#[cfg(test)]"), ...rs("top_words").split("\n")];
     const start = Date.now();
