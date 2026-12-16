@@ -248,7 +248,7 @@ function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, ski
 }
 
 const RUST_TEST_ATTR = /^\s*#\[cfg\(test\)\]/;
-const rustCode = (line: string) => line.replace(/r(#*)"[^"]*"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'/g, '""').replace(/\/\/.*$/, "");
+const rustCode = (line: string) => line.replace(/r(#*)"[\s\S]*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'/g, '""').replace(/\/\/.*$/, "");
 
 function rustItemEnd(lines: string[], from: number, firstCol: number): number | undefined {
   let depth = 0;

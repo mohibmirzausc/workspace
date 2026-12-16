@@ -768,6 +768,29 @@ ${body.replace(/^/gm, "    ")}
     }
   });
 
+  it("still reports a copy that starts in a test module and runs into normal code", () => {
+    const longest = `pub fn longest(items: &[String]) -> Option<String> {
+    let mut best: Option<String> = None;
+    for item in items {
+        let word = item.trim();
+        match &best {
+            Some(b) if b.len() >= word.len() => {}
+            _ => best = Some(word.to_string()),
+        }
+    }
+    best
+}
+`;
+    const span = (head: string) => `${head} {\n${rs("first_part")}}\n\n${longest}`;
+    const dir = repo({ "src/a.rs": span("mod helpers") });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/n.rs": span("#[cfg(test)]\nmod tests") });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.deepEqual(r.findings.filter((f) => f.id === "duplicate").map((f) => f.file), ["src/n.rs"]);
+  });
+
   it("treats a one-line #[cfg(test)] mod tests { as a test module", () => {
     const oneLine = (body: string) => `pub fn lib() -> u8 {\n    1\n}\n\n#[cfg(test)] mod tests {\n    use super::*;\n\n${body.replace(/^/gm, "    ")}\n}\n`;
     assert.deepEqual(copyFiles(runHygiene({ cwd: repo({ "src/a.rs": oneLine(rs("top_words")), "src/b.rs": oneLine(rs("top_terms")) }) })), []);
