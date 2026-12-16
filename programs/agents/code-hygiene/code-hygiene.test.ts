@@ -823,6 +823,34 @@ describe("qlty smells", () => {
     assert.ok(notes.some((n) => /^smell: src\/old\.ts:\S+ \[function-complexity\]/.test(n)), notes.join("\n"));
   });
 
+  it("ignores a smell for a file it did not give qlty, without crashing", () => {
+    const sarif = JSON.stringify({ runs: [{ results: [{ ruleId: "qlty:file-complexity", message: { text: "High total complexity (count = 60)" }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/gone.ts" }, region: { startLine: 1, endLine: 9 } } }] }] }] });
+    const dir = repo({ "src/old.ts": "export const old = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/n.ts": deep("route") });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const qlty = fakeQlty(`printf '%s' '${sarif}'; exit 0`);
+    const base = runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    assert.deepEqual([base.errors, smells(base)], [[], []]);
+    assert.deepEqual(smells(runHygiene({ cwd: dir, env: withQlty({ CODE_HYGIENE_QLTY: qlty }) })), []);
+  });
+
+  it("full mode says when no file is in scope, so 0 smells is not read as clean", () => {
+    const qlty = fakeQlty("");
+    const r = runHygiene({ cwd: repo({ "src/a.tsx": deep("route"), "run.sh": "echo a\necho b\necho c\necho d\necho e\necho f\n" }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    assert.match(r.notes.join("\n"), /^qlty smells: no files in scope \(the copy check's files in a language qlty reads\)$/m);
+  });
+
+  it("prepares qlty's folder with the caller's git, not the /usr/bin stub", () => {
+    const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const bin = mkdtempSync(join(tmpdir(), "code-hygiene-git-"));
+    writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$*" >> ${bin}/calls\nexec ${realGit} "$@"\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    cliWith({ CODE_HYGIENE_LOG: "off", CODE_HYGIENE_QLTY: fakeQlty(""), PATH: `${bin}:${process.env.PATH}` }, repo({ "src/a.ts": deep("route") }));
+    assert.match(readFileSync(join(bin, "calls"), "utf8"), /^init -q$/m);
+  });
+
   it("says plainly when the shell is already sandboxed", () => {
     const qlty = fakeQlty("echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71");
     const r = runHygiene({ cwd: repo({ "src/a.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });

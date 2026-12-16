@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative } from "node:path";
 
@@ -19,7 +19,7 @@ const OPT_OUT_KEYS = new Set(["disable", "base"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const COPY_NOTES_MAX = 50;
 const SMELL_NOTES_MAX = 50;
-const SMELL_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".py", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
+const SMELL_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".py", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
 const SMELL_FILE_MAX = 1024 * 1024;
 const SMELL_TOTAL_MAX = 256 * 1024 * 1024;
 const NO_NETWORK = "(version 1)(allow default)(deny network*)";
@@ -284,7 +284,7 @@ function smellCandidates(root: string, scan: CopyScan, env: NodeJS.ProcessEnv): 
     .sort((a, b) => a.file.localeCompare(b.file));
 }
 
-function runQlty(qlty: string, files: string[], root: string): Smell[] | string {
+function runQlty(qlty: string, files: string[], root: string, git: string): Smell[] | string {
   const work = mkdtempSync(join(tmpdir(), "code-hygiene-qlty-"));
   try {
     const tree = join(work, "tree");
@@ -297,7 +297,7 @@ function runQlty(qlty: string, files: string[], root: string): Smell[] | string 
     const home = join(work, "home");
     mkdirSync(home);
     const env = { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: work, QLTY_TELEMETRY: "off" };
-    const init = spawnSync("git", ["init", "-q"], { cwd: tree, env, encoding: "utf8" });
+    const init = spawnSync(git, ["init", "-q"], { cwd: tree, env, encoding: "utf8" });
     if (init.status !== 0) return `git init failed: ${(init.stderr || "").trim()}`;
     const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, qlty, "smells", "--all", "--sarif", "--no-upgrade-check"], { cwd: tree, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
     if (r.error) return `could not run qlty: ${r.error.message}`;
@@ -315,6 +315,17 @@ function runQlty(qlty: string, files: string[], root: string): Smell[] | string 
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+function onPath(cmd: string, env: NodeJS.ProcessEnv): string {
+  for (const dir of (env.PATH ?? "").split(":")) {
+    if (!isAbsolute(dir)) continue;
+    try {
+      accessSync(join(dir, cmd), constants.X_OK);
+      return join(dir, cmd);
+    } catch {}
+  }
+  return cmd;
 }
 
 function lineCount(path: string): number {
@@ -344,13 +355,15 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
     throw e;
   }
   const files = candidates.map((c) => c.file);
+  if (!files.length && !ranges) notes.push("qlty smells: no files in scope (the copy check's files in a language qlty reads)");
   if (!files.length || (ranges && !files.some((f) => ranges.has(f)))) return 0;
   const total = candidates.reduce((n, c) => n + c.size, 0);
   if (total > SMELL_TOTAL_MAX) return notChecked(`${files.length} files, ${Math.round(total / 1048576)} MB in scope, over the ${SMELL_TOTAL_MAX / 1048576} MB limit`);
-  const result = runQlty(qlty, files, root);
+  const result = runQlty(qlty, files, root, onPath("git", env));
   if (typeof result === "string") return notChecked(result);
+  const given = new Set(files);
   const kept = result
-    .filter((x) => keepSmell(x, ranges, root))
+    .filter((x) => given.has(x.file) && keepSmell(x, ranges, root))
     .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
   if (!kept.length) return 0;
   if (!ranges) {
