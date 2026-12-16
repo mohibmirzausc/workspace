@@ -131,12 +131,20 @@ function checkKeys(data: Record<string, unknown>, allowed: Set<string>, label: s
 
 type RepoConfig = { disabled: Set<string>; base?: string; ignore: string[] };
 
-const IGNORE_ENTRY = /^[A-Za-z0-9_.*?\[\]{}-][^,!]*$/;
+const DOT = "\uE000";
+const undot = (path: string) => path.split("/").map((seg) => (seg.startsWith(".") ? DOT + seg.slice(1) : seg)).join("/");
+const ignoreRoot = (entry: string) => entry.replace(/\/\*\*$/, "").replace(/\/+$/, "");
+
+function validIgnoreEntry(x: unknown): boolean {
+  if (typeof x !== "string" || !x.trim() || /^[\s!/-]/.test(x) || /[,!]/.test(x)) return false;
+  const segments = x.split("/");
+  return !segments.includes("..") && segments[0] !== "." && !/^[*/]+$/.test(x);
+}
 
 function ignoredBy(entries: string[]): (file: string) => boolean {
-  const patterns = entries.map((e) => e.replace(/\/\*\*$/, "").replace(/\/+$/, ""));
+  const patterns = entries.map((e) => undot(ignoreRoot(e)));
   return (file) => {
-    const parts = file.split("/");
+    const parts = undot(file).split("/");
     return parts.some((_, i) => {
       const path = parts.slice(0, i + 1).join("/");
       return patterns.some((p) => matchesGlob(path, p));
@@ -156,8 +164,8 @@ function readRepoConfig(root: string): RepoConfig {
     throw new SetupError(`${OPT_OUT_FILE}: "base" must be a branch or ref name such as "origin/develop", not HEAD`);
   }
   const ignore = data.ignore ?? [];
-  if (!Array.isArray(ignore) || !ignore.every((x) => typeof x === "string" && IGNORE_ENTRY.test(x) && !x.split("/").includes(".."))) {
-    throw new SetupError(`${OPT_OUT_FILE}: "ignore" must be a list of relative paths or globs, such as "agents/*/evidence" (no "!", "..", commas or leading "/")`);
+  if (!Array.isArray(ignore) || !ignore.every(validIgnoreEntry)) {
+    throw new SetupError(`${OPT_OUT_FILE}: "ignore" must be a list of relative paths or globs, such as "agents/*/evidence" (no "!", "..", "." or "./", commas, a leading "/", "-" or space, or only wildcards)`);
   }
   return { disabled: new Set(disable), base, ignore };
 }
@@ -182,7 +190,7 @@ function astGrep(layer: "global" | "repo", config: string, root: string, files: 
   else for (let i = 0; i < files.length; i += FILE_BATCH) batches.push(files.slice(i, i + FILE_BATCH));
   const findings: Finding[] = [];
   for (const batch of batches) {
-    const globs = files === undefined ? ignore.flatMap((g) => ["--globs", `!${g}`]) : [];
+    const globs = files === undefined ? ignore.flatMap((g) => ["--globs", `!/${g}`]) : [];
     const r = run("ast-grep", ["scan", "-c", config, "--json=stream", ...globs, "--", ...batch], root, env);
     if (r.status !== 0 && r.status !== 1) throw new SetupError(`ast-grep scan (${layer} rules) failed: ${r.stderr.trim() || `exit ${r.status}`}`);
     for (const l of r.stdout.split("\n")) {
@@ -438,7 +446,7 @@ export function runHygiene(opts: Options): Report {
     const root = top.stdout.trim();
     const { disabled, base: repoBase, ignore } = readRepoConfig(root);
     const skip = ignoredBy(ignore);
-    const skipGlobs = ignore.map((e) => e.replace(/\/\*\*$/, "").replace(/\/+$/, ""));
+    const skipGlobs = ignore.map(ignoreRoot);
     base = opts.base ?? repoBase ?? DEFAULT_BASE;
     const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
     if (ranges) for (const f of [...ranges.keys()]) if (skip(f)) ranges.delete(f);
