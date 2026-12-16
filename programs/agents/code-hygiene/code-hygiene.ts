@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, extname, isAbsolute, join, relative } from "node:path";
+import { dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
@@ -15,7 +15,7 @@ type Clone = { firstFile: { name: string; start: number; end: number }; secondFi
 const GLOBAL_DIR = import.meta.dirname;
 const DEFAULT_BASE = "origin/main";
 const OPT_OUT_FILE = ".code-hygiene.json";
-const OPT_OUT_KEYS = new Set(["disable", "base"]);
+const OPT_OUT_KEYS = new Set(["disable", "base", "ignore"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const COPY_NOTES_MAX = 50;
 const SMELL_NOTES_MAX = 50;
@@ -129,9 +129,32 @@ function checkKeys(data: Record<string, unknown>, allowed: Set<string>, label: s
   if (unknown.length) throw new SetupError(`${label}: unknown key ${unknown.join(", ")} (allowed: ${[...allowed].join(", ")})`);
 }
 
-function readRepoConfig(root: string): { disabled: Set<string>; base?: string } {
+type RepoConfig = { disabled: Set<string>; base?: string; ignore: string[] };
+
+const DOT = "\uE000";
+const undot = (path: string) => path.split("/").map((seg) => (seg.startsWith(".") ? DOT + seg.slice(1) : seg)).join("/");
+const ignoreRoot = (entry: string) => entry.replace(/\/\*\*$/, "").replace(/\/+$/, "");
+
+function validIgnoreEntry(x: unknown): boolean {
+  if (typeof x !== "string" || !x.trim() || /^[\s!/-]/.test(x) || /[,!]/.test(x)) return false;
+  const segments = x.split("/");
+  return !segments.includes("..") && segments[0] !== "." && !/^[*/]+$/.test(x);
+}
+
+function ignoredBy(entries: string[]): (file: string) => boolean {
+  const patterns = entries.map((e) => undot(ignoreRoot(e)));
+  return (file) => {
+    const parts = undot(file).split("/");
+    return parts.some((_, i) => {
+      const path = parts.slice(0, i + 1).join("/");
+      return patterns.some((p) => matchesGlob(path, p));
+    });
+  };
+}
+
+function readRepoConfig(root: string): RepoConfig {
   const path = join(root, OPT_OUT_FILE);
-  if (!existsSync(path)) return { disabled: new Set() };
+  if (!existsSync(path)) return { disabled: new Set(), ignore: [] };
   const data = readJson(path, OPT_OUT_FILE);
   checkKeys(data, OPT_OUT_KEYS, OPT_OUT_FILE);
   const disable = data.disable ?? [];
@@ -140,7 +163,11 @@ function readRepoConfig(root: string): { disabled: Set<string>; base?: string } 
   if (base !== undefined && (typeof base !== "string" || !REF_NAME.test(base) || base.includes("..") || base.endsWith("HEAD"))) {
     throw new SetupError(`${OPT_OUT_FILE}: "base" must be a branch or ref name such as "origin/develop", not HEAD`);
   }
-  return { disabled: new Set(disable), base };
+  const ignore = data.ignore ?? [];
+  if (!Array.isArray(ignore) || !ignore.every(validIgnoreEntry)) {
+    throw new SetupError(`${OPT_OUT_FILE}: "ignore" must be a list of relative paths or globs, such as "agents/*/evidence" (no "!", "..", "." or "./", commas, a leading "/", "-" or space, or only wildcards)`);
+  }
+  return { disabled: new Set(disable), base, ignore };
 }
 
 function copyNotes(clones: Clone[], rel: (name: string) => string): string[] {
@@ -157,13 +184,14 @@ function checkRepoSgconfig(path: string) {
   }
 }
 
-function astGrep(layer: "global" | "repo", config: string, root: string, files: string[] | undefined, env: NodeJS.ProcessEnv): Finding[] {
+function astGrep(layer: "global" | "repo", config: string, root: string, files: string[] | undefined, env: NodeJS.ProcessEnv, ignore: string[]): Finding[] {
   const batches: string[][] = [];
   if (files === undefined) batches.push(["."]);
   else for (let i = 0; i < files.length; i += FILE_BATCH) batches.push(files.slice(i, i + FILE_BATCH));
   const findings: Finding[] = [];
   for (const batch of batches) {
-    const r = run("ast-grep", ["scan", "-c", config, "--json=stream", "--", ...batch], root, env);
+    const globs = files === undefined ? ignore.flatMap((g) => ["--globs", `!/${g}`]) : [];
+    const r = run("ast-grep", ["scan", "-c", config, "--json=stream", ...globs, "--", ...batch], root, env);
     if (r.status !== 0 && r.status !== 1) throw new SetupError(`ast-grep scan (${layer} rules) failed: ${r.stderr.trim() || `exit ${r.status}`}`);
     for (const l of r.stdout.split("\n")) {
       if (!l.trim()) continue;
@@ -195,14 +223,14 @@ function jscpdSettings(root: string, globalDir: string): { settings: Record<stri
 type JscpdReport = { duplicates: Clone[]; statistics: { total: { percentage: number; clones: number }; formats?: Record<string, { sources?: Record<string, unknown> }> } };
 type CopyScan = { report?: JscpdReport; settings: Record<string, unknown>; label: string };
 
-function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv): CopyScan {
+function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, skip: string[]): CopyScan {
   const { settings, label } = jscpdSettings(root, globalDir);
   const out = mkdtempSync(join(tmpdir(), "code-hygiene-jscpd-"));
   try {
     const config = join(out, "config.json");
     const { path, ignore, ...rest } = settings;
     const paths = stringList(path, label, "path").map((p) => (isAbsolute(p) ? p : `./${p}`));
-    const ignores = stringList(ignore, label, "ignore");
+    const ignores = [...stringList(ignore, label, "ignore"), ...skip.flatMap((g) => [g, `${g}/**`])];
     if (ignores.some((p) => p.includes(","))) throw new SetupError(`${label}: an "ignore" entry has a comma, which jscpd reads as two patterns`);
     writeFileSync(config, JSON.stringify({ ...JSCPD_LIMITS, ...rest, output: out, reporters: ["json"], silent: true, absolute: false }));
     const args = ["--config", config, "--store", "", "--reporters", "json", "--output", out, "--silent"];
@@ -416,26 +444,29 @@ export function runHygiene(opts: Options): Report {
     const top = run("git", ["rev-parse", "--show-toplevel"], opts.cwd, env);
     if (top.status !== 0) throw new SetupError(`${opts.cwd} is not inside a git repository`);
     const root = top.stdout.trim();
-    const { disabled, base: repoBase } = readRepoConfig(root);
+    const { disabled, base: repoBase, ignore } = readRepoConfig(root);
+    const skip = ignoredBy(ignore);
+    const skipGlobs = ignore.map(ignoreRoot);
     base = opts.base ?? repoBase ?? DEFAULT_BASE;
     const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
+    if (ranges) for (const f of [...ranges.keys()]) if (skip(f)) ranges.delete(f);
     const files = ranges ? [...ranges.keys()].filter((f) => existsSync(join(root, f))) : undefined;
     const repoSg = join(root, "sgconfig.yml");
     if (existsSync(repoSg)) checkRepoSgconfig(repoSg);
 
     const findings: Finding[] = [];
-    if (!files || files.length) findings.push(...astGrep("global", join(globalDir, "sgconfig.yml"), root, files, env).filter((f) => !disabled.has(f.id)));
+    if (!files || files.length) findings.push(...astGrep("global", join(globalDir, "sgconfig.yml"), root, files, env, skipGlobs).filter((f) => !disabled.has(f.id)));
     if (existsSync(repoSg)) {
       const t = run("ast-grep", ["test", "--skip-snapshot-tests"], root, env);
       if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
-      if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env));
+      if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env, skipGlobs));
     }
     let scan: CopyScan | undefined;
     if (!disabled.has("duplicates")) {
-      scan = scanCopies(root, globalDir, env);
+      scan = scanCopies(root, globalDir, env, skipGlobs);
       findings.push(...duplicates(scan, root, mode, ranges, notes, base));
     }
-    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env), env, notes);
+    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));

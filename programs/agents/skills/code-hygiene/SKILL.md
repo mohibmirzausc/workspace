@@ -37,8 +37,9 @@ It also reports any added lines that copy existing code, with both places. `--ba
 `code-hygiene` with no flag checks the whole repo.
 
 If the repo has its own check (for example `npm run check` in `~/src/memory`), run that too. Do not raise a
-threshold, add `ignore` entries, delete or weaken a rule, or switch a rule off in `.code-hygiene.json` to pass: fix
-the code. If a finding looks wrong, tell the user. For each copy: reuse
+threshold, add `ignore` entries (in `.jscpd.json` or `.code-hygiene.json`), delete or weaken a rule, or switch a rule off
+in `.code-hygiene.json` to pass: fix the code. `.code-hygiene.json` `ignore` is only for folders that are not
+maintained code (records, agent evidence, vendored copies committed on purpose); the repo owner adds it. If a finding looks wrong, tell the user. For each copy: reuse
 the existing helper, or move both copies into one shared helper. Two copies that already differ in behaviour are a
 finding. Report the difference; do not pick one in silence.
 
@@ -91,8 +92,8 @@ workspace PR):
 - jscpd finds exact and renamed copies, not code that does the same thing in a different way.
 - Plain jscpd output ends with advertising lines; ignore them. `code-hygiene` hides them.
 - code-hygiene skips tests, fixtures, `.worktrees/` and git-ignored files, but not other dot folders. A repo that
-  keeps reference copies (for example under `.planning/`) needs an `ignore` entry in its `.jscpd.json`, added by
-  the repo owner.
+  keeps reference copies (for example under `.planning/`) needs an `ignore` entry in its `.code-hygiene.json` (it
+  skips rules, copies and smells), added by the repo owner.
 - The global rules catch the usual ways to write a call, not every one (a namespace import such as `cp.exec` gets
   past them). Rules check `.ts` and `.js` files, not `.tsx`.
 - ast-grep from Nix may be older than the npm version a repo pins; rules that use only `pattern`, `kind`,
