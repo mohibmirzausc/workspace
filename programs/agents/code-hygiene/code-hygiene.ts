@@ -247,18 +247,100 @@ function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, ski
   }
 }
 
+const RUST_TEST_ATTR = /^\s*#\[cfg\(test\)\]/;
+const RUST_RAW_STRING = /r(#*)"/y;
+const RUST_CHAR = /'(?:\\(?:x[0-9a-fA-F]{2}|.)|[^\\'])'/uy;
+
+function rustItemEnd(lines: string[], from: number, firstCol: number): number | undefined {
+  let depth = 0;
+  let inString = false;
+  let rawHashes: string | undefined;
+  let comments = 0;
+  for (let j = from; j < lines.length; j++) {
+    const line = lines[j]!;
+    for (let k = j === from ? firstCol : 0; k < line.length; k++) {
+      const ch = line[k]!;
+      if (inString) {
+        if (rawHashes === undefined && ch === "\\") k++;
+        else if (ch === '"' && line.startsWith(rawHashes ?? "", k + 1)) inString = false;
+        continue;
+      }
+      if (comments > 0) {
+        if (line.startsWith("*/", k)) [comments, k] = [comments - 1, k + 1];
+        else if (line.startsWith("/*", k)) [comments, k] = [comments + 1, k + 1];
+        continue;
+      }
+      if (line.startsWith("//", k)) break;
+      if (line.startsWith("/*", k)) {
+        [comments, k] = [1, k + 1];
+        continue;
+      }
+      RUST_RAW_STRING.lastIndex = k;
+      const raw = RUST_RAW_STRING.exec(line);
+      if (raw) {
+        [inString, rawHashes, k] = [true, raw[1]!, k + raw[0].length - 1];
+        continue;
+      }
+      if (ch === '"') {
+        [inString, rawHashes] = [true, undefined];
+        continue;
+      }
+      if (ch === "'") {
+        RUST_CHAR.lastIndex = k;
+        const char = RUST_CHAR.exec(line);
+        if (char) k += char[0].length - 1;
+        continue;
+      }
+      if (ch === ";" && depth === 0) return j;
+      if (ch === "{") depth++;
+      else if (ch === "}" && --depth === 0) return j;
+    }
+  }
+  return undefined;
+}
+
+export function rustTestRegions(lines: string[]): [number, number][] {
+  const regions: [number, number][] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const attr = RUST_TEST_ATTR.exec(lines[i]!);
+    if (!attr) continue;
+    const end = rustItemEnd(lines, i, attr[0].length);
+    if (end === undefined) break;
+    regions.push([i + 1, end + 1]);
+    i = end;
+  }
+  return regions;
+}
+
+function rustTests(root: string): (file: string, start: number, end: number) => boolean {
+  const cache = new Map<string, [number, number][]>();
+  return (file, start, end) => {
+    if (extname(file) !== ".rs") return false;
+    if (!cache.has(file)) {
+      const path = join(root, file);
+      cache.set(file, existsSync(path) ? rustTestRegions(readFileSync(path, "utf8").split("\n")) : []);
+    }
+    return cache.get(file)!.some(([a, b]) => a <= start && end <= b);
+  };
+}
+
 const relTo = (root: string) => (name: string) => (isAbsolute(name) ? relative(root, name) : name.replace(/^\.\//, ""));
 
 function duplicates(scan: CopyScan, root: string, mode: Mode, ranges: Ranges | undefined, notes: string[], base: string): Finding[] {
-  const { report, settings, label } = scan;
-  if (!report) return [];
+  const { settings, label } = scan;
+  if (!scan.report) return [];
+  const inTest = rustTests(root);
   const rel = relTo(root);
+  const report = { ...scan.report, duplicates: scan.report.duplicates.filter((c) => !(inTest(rel(c.firstFile.name), c.firstFile.start, c.firstFile.end) && inTest(rel(c.secondFile.name), c.secondFile.start, c.secondFile.end))) };
   if (mode === "full") {
-    const { percentage, clones } = report.statistics.total;
+    const { percentage } = report.statistics.total;
+    const clones = report.duplicates.length;
     const threshold = typeof settings.threshold === "number" ? settings.threshold : undefined;
     if (threshold !== undefined && percentage > threshold) {
-      notes.push(...copyNotes(report.duplicates, rel));
-      return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${clones} copies, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base ${base} to see the copies your change added.` }];
+      const all = scan.report.duplicates;
+      const testOnly = all.length - clones;
+      notes.push(...copyNotes(all, rel));
+      return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${all.length} copies${testOnly ? ` (${testOnly} between Rust test modules)` : ""}, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base ${base} to see the copies your change added.` }];
     }
     if (clones > 0) {
       const n = `${clones} ${clones === 1 ? "copy" : "copies"} (${percentage}% duplicated lines)`;
@@ -271,7 +353,7 @@ function duplicates(scan: CopyScan, root: string, mode: Mode, ranges: Ranges | u
   for (const c of report.duplicates) {
     const sides: Place[] = [c.firstFile, c.secondFile].map((s) => ({ file: rel(s.name), start: s.start, end: s.end }));
     for (const [i, side] of sides.entries()) {
-      if (!ranges || !touches(ranges, side.file, side.start, side.end)) continue;
+      if (!ranges || !touches(ranges, side.file, side.start, side.end) || inTest(side.file, side.start, side.end)) continue;
       const other = sides[1 - i]!;
       findings.push({ layer: "duplicates", id: "duplicate", file: side.file, line: side.start, endLine: side.end, other, message: `lines ${side.start}-${side.end} copy ${other.file}:${other.start}-${other.end}; reuse it or share one helper` });
       break;
@@ -390,8 +472,9 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   const result = runQlty(qlty, files, root, onPath("git", env));
   if (typeof result === "string") return notChecked(result);
   const given = new Set(files);
+  const inTest = rustTests(root);
   const kept = result
-    .filter((x) => given.has(x.file) && keepSmell(x, ranges, root))
+    .filter((x) => given.has(x.file) && !inTest(x.file, x.start, x.end) && keepSmell(x, ranges, root))
     .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
   if (!kept.length) return 0;
   if (!ranges) {
