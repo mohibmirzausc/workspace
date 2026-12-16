@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
-import { addedLines, runHygiene } from "./code-hygiene.ts";
+import { addedLines, formatReport, runHygiene } from "./code-hygiene.ts";
 
 const CLI = join(import.meta.dirname, "code-hygiene.ts");
 const scratchLog = () => join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "runs.jsonl");
@@ -169,8 +169,9 @@ describe("runHygiene", () => {
     const dir = repo({ "src/a.ts": helper("topWords"), "src/b.ts": helper("topTerms") });
     const r = runHygiene({ cwd: dir });
     assert.deepEqual(r.findings, []);
-    assert.equal(r.notes.length, 1);
+    assert.equal(r.notes.length, 2);
     assert.match(r.notes[0] ?? "", /1 copy/);
+    assert.match(r.notes[1] ?? "", /^copy: /);
   });
 
   it("a missing tool is a setup error", () => {
@@ -469,5 +470,145 @@ describe("run log", () => {
     cliWith({ CODE_HYGIENE_LOG: "", XDG_STATE_HOME: state }, dir);
     assert.equal(statSync(join(state, "code-hygiene")).mode & 0o777, 0o700);
     assert.equal(statSync(join(state, "code-hygiene", "runs.jsonl")).mode & 0o777, 0o600);
+  });
+});
+
+const goHelper = (name: string) => `package lib
+
+func ${name}(items []string) map[string]int {
+	counts := map[string]int{}
+	for _, item := range items {
+		key := strings.ToLower(strings.TrimSpace(item))
+		if len(key) == 0 {
+			continue
+		}
+		counts[key] = counts[key] + 1
+	}
+	return counts
+}
+`;
+
+function branches(extra: Record<string, string> = {}): string {
+  const dir = repo({ "src/a.ts": 'eval("old");\n', ...extra });
+  git(dir, "switch", "-q", "-c", "dev");
+  write(dir, { "src/d.ts": 'eval("dev");\n' });
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "dev");
+  git(dir, "switch", "-q", "-c", "topic");
+  write(dir, { "src/t.ts": 'eval("topic");\n' });
+  git(dir, "add", "-A");
+  git(dir, "commit", "-q", "-m", "topic");
+  return dir;
+}
+
+describe("copy locations in full mode", () => {
+  it("lists where each copy is", () => {
+    const dir = repo({ "src/a.ts": helper("topWords"), "src/b.ts": helper("topTerms") });
+    assert.match(runHygiene({ cwd: dir }).notes.join("\n"), /^copy: src\/[ab]\.ts:\d+-\d+ = src\/[ab]\.ts:\d+-\d+$/m);
+  });
+
+  it("lists the copies also when they are over the threshold", () => {
+    const dir = repo({ "src/a.ts": helper("topWords"), "src/b.ts": helper("topTerms"), ".jscpd.json": '{ "path": ["src"], "minTokens": 30, "threshold": 1 }\n' });
+    const r = runHygiene({ cwd: dir });
+    assert.deepEqual(ids(r), ["duplicate-threshold"]);
+    assert.match(r.notes.join("\n"), /^copy: src\/[ab]\.ts:\d+-\d+ = /m);
+  });
+
+  it("lists at most 50 copies and says how many more there are", () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 56; i++) files[`src/f${i}.ts`] = helper(`top${i}`);
+    const notes = runHygiene({ cwd: repo(files) }).notes;
+    assert.equal(notes.filter((n) => n.startsWith("copy: ")).length, 50);
+    assert.match(notes.join("\n"), /^and 5 more copies$/m);
+  });
+});
+
+describe("the repo's base branch", () => {
+  it(".code-hygiene.json base is the default for --base", () => {
+    const dir = branches({ ".code-hygiene.json": '{ "base": "dev" }\n' });
+    const r = runHygiene({ cwd: dir, mode: "base" });
+    assert.deepEqual(r.findings.map((f) => f.file), ["src/t.ts"]);
+    assert.equal(r.base, "dev");
+  });
+
+  it("--base <ref> wins over the repo's base", () => {
+    const dir = branches({ ".code-hygiene.json": '{ "base": "dev" }\n' });
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.deepEqual(r.findings.map((f) => f.file), ["src/d.ts", "src/t.ts"]);
+    assert.equal(r.base, "main");
+  });
+
+  it("without a repo base, --base still defaults to origin/main", () => {
+    const r = runHygiene({ cwd: branches(), mode: "base" });
+    assert.match(r.errors.join("\n"), /origin\/main/);
+  });
+
+  it("refuses a repo base that is not a plain ref name", () => {
+    for (const value of ['"-x"', "5", '"a b"', '"a..b"', '""', '"HEAD"', '"ORIG_HEAD"', '"origin/HEAD"']) {
+      const dir = repo({ "src/a.ts": "export const a = 1;\n", ".code-hygiene.json": `{ "base": ${value} }\n` });
+      const r = runHygiene({ cwd: dir, mode: "base" });
+      assert.equal(r.errors.length, 1, value);
+      assert.match(r.errors[0] ?? "", /\.code-hygiene\.json: "base" must be a branch or ref name/, value);
+    }
+  });
+
+  it("names the repo's base in the full-mode copy note", () => {
+    const dir = repo({ "src/a.ts": helper("topWords"), "src/b.ts": helper("topTerms"), ".code-hygiene.json": '{ "base": "dev" }\n' });
+    assert.match(runHygiene({ cwd: dir }).notes.join("\n"), /code-hygiene --base dev /);
+  });
+
+  it("the run log records the repo's base also when that base does not exist", () => {
+    const dir = repo({ "src/a.ts": "export const a = 1;\n", ".code-hygiene.json": '{ "base": "nosuch" }\n' });
+    const log = scratchLog();
+    cliWith({ CODE_HYGIENE_LOG: log }, dir, "--base");
+    assert.equal(logLines(log)[0].base, "nosuch");
+    assert.equal(logLines(log)[0].exit, 2);
+    assert.equal(runHygiene({ cwd: dir, mode: "base" }).base, "nosuch");
+  });
+
+  it("the run log records --base <ref> when it wins over the repo's base", () => {
+    const dir = branches({ ".code-hygiene.json": '{ "base": "dev" }\n' });
+    const log = scratchLog();
+    cliWith({ CODE_HYGIENE_LOG: log }, dir, "--base", "main");
+    assert.equal(logLines(log)[0].base, "main");
+  });
+
+  it("says so when the base is at HEAD, so only uncommitted lines are checked", () => {
+    const dir = branches({ ".code-hygiene.json": '{ "base": "topic" }\n' });
+    const r = runHygiene({ cwd: dir, mode: "base" });
+    assert.deepEqual(r.findings, []);
+    assert.match(r.notes.join("\n"), /^base topic is at HEAD: only uncommitted lines were checked$/m);
+    assert.doesNotMatch(runHygiene({ cwd: dir, mode: "base", base: "main" }).notes.join("\n"), /is at HEAD/);
+  });
+
+  it("the run log records the base that was used", () => {
+    const dir = branches({ ".code-hygiene.json": '{ "base": "dev" }\n' });
+    const log = scratchLog();
+    cliWith({ CODE_HYGIENE_LOG: log }, dir, "--base");
+    assert.equal(logLines(log)[0].base, "dev");
+  });
+});
+
+describe("test files in the global copy check", () => {
+  it("skips Go and Python test files", () => {
+    const py = (n: string) => `def ${n}(items):\n    counts = {}\n    for item in items:\n        key = item.strip().lower()\n        if not key:\n            continue\n        counts[key] = counts.get(key, 0) + 1\n    ordered = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)\n    return dict(ordered[:10])\n`;
+    const skipped = repo({ "lib/a.go": goHelper("TopWords"), "lib/a_test.go": goHelper("TopTerms"), "py/c.py": py("top_words"), "py/test_c.py": py("top_terms"), "py/c_test.py": py("top_items") });
+    assert.deepEqual(runHygiene({ cwd: skipped }).notes, []);
+    const counted = repo({ "lib/a.go": goHelper("TopWords"), "lib/b.go": goHelper("TopTerms") });
+    assert.match(runHygiene({ cwd: counted }).notes.join("\n"), /jscpd: 1 copy/);
+  });
+});
+
+describe("text report", () => {
+  it("prints control characters in file names and notes as escapes", () => {
+    const text = formatReport({
+      findings: [{ layer: "global", id: "no-eval", file: "a\u001b]0;X\u0007.ts", line: 1, message: "m\nerror: fake" }],
+      errors: [],
+      notes: ["copy: b\nerror: fake.ts:1-2 = c\u007f.ts:1-2"],
+    });
+    assert.doesNotMatch(text, /[\u0000-\u0009\u000b-\u001f\u007f]/);
+    assert.equal(text.split("\n").filter((l) => l.startsWith("error:")).length, 0);
+    assert.match(text, /a\\x1b\]0;X\\x07\.ts:1:/);
+    assert.match(text, /c\\x7f\.ts/);
   });
 });

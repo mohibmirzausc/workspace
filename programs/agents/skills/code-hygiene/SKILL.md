@@ -16,7 +16,8 @@ jscpd finds a problem nobody told it about. After you fix it, an ast-grep rule s
 
 ## Before you open a PR
 
-Run `code-hygiene --base origin/main` in the repo (or `--staged` before a commit). It checks only the lines your
+Run `code-hygiene --base` in the repo (or `--staged` before a commit). It compares with the repo's `base` in
+`.code-hygiene.json`, else `origin/main`; when the repo's work branch is another one, pass it: `--base origin/<branch>`. It checks only the lines your
 change adds, against two layers of rules:
 
 - **global** rules in `~/src/workspace/programs/agents/code-hygiene/` (true in any project);

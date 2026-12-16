@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative } from "node:path";
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
 export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; file: string; line: number; endLine?: number; other?: Place; message: string };
-export type Report = { findings: Finding[]; errors: string[]; notes: string[] };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string };
 export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string };
 
 type Ranges = Map<string, [number, number][]>;
@@ -15,7 +15,9 @@ type Clone = { firstFile: { name: string; start: number; end: number }; secondFi
 const GLOBAL_DIR = import.meta.dirname;
 const DEFAULT_BASE = "origin/main";
 const OPT_OUT_FILE = ".code-hygiene.json";
-const OPT_OUT_KEYS = new Set(["disable"]);
+const OPT_OUT_KEYS = new Set(["disable", "base"]);
+const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
+const COPY_NOTES_MAX = 50;
 const JSCPD_KEYS = new Set(["path", "pattern", "ignore", "format", "formatsExts", "minTokens", "minLines", "maxLines", "maxSize", "threshold", "mode", "gitignore", "absolute", "ignorePattern", "noSymlinks", "skipLocal", "reporters", "silent", "output"]);
 const JSCPD_LIMITS = { maxLines: 100000, maxSize: "10mb" };
 const FILE_BATCH = 400;
@@ -119,14 +121,25 @@ function checkKeys(data: Record<string, unknown>, allowed: Set<string>, label: s
   if (unknown.length) throw new SetupError(`${label}: unknown key ${unknown.join(", ")} (allowed: ${[...allowed].join(", ")})`);
 }
 
-function readOptOut(root: string): Set<string> {
+function readRepoConfig(root: string): { disabled: Set<string>; base?: string } {
   const path = join(root, OPT_OUT_FILE);
-  if (!existsSync(path)) return new Set();
+  if (!existsSync(path)) return { disabled: new Set() };
   const data = readJson(path, OPT_OUT_FILE);
   checkKeys(data, OPT_OUT_KEYS, OPT_OUT_FILE);
   const disable = data.disable ?? [];
   if (!Array.isArray(disable) || !disable.every((x) => typeof x === "string")) throw new SetupError(`${OPT_OUT_FILE}: "disable" must be a list of rule ids`);
-  return new Set(disable);
+  const base = data.base;
+  if (base !== undefined && (typeof base !== "string" || !REF_NAME.test(base) || base.includes("..") || base.endsWith("HEAD"))) {
+    throw new SetupError(`${OPT_OUT_FILE}: "base" must be a branch or ref name such as "origin/develop", not HEAD`);
+  }
+  return { disabled: new Set(disable), base };
+}
+
+function copyNotes(clones: Clone[], rel: (name: string) => string): string[] {
+  const place = (s: Clone["firstFile"]) => `${rel(s.name)}:${s.start}-${s.end}`;
+  const notes = clones.slice(0, COPY_NOTES_MAX).map((c) => `copy: ${place(c.firstFile)} = ${place(c.secondFile)}`);
+  if (clones.length > COPY_NOTES_MAX) notes.push(`and ${clones.length - COPY_NOTES_MAX} more copies`);
+  return notes;
 }
 
 function checkRepoSgconfig(path: string) {
@@ -171,7 +184,7 @@ function jscpdSettings(root: string, globalDir: string): { settings: Record<stri
   return { settings, label: ".jscpd.json" };
 }
 
-function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, globalDir: string, env: NodeJS.ProcessEnv, notes: string[]): Finding[] {
+function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, globalDir: string, env: NodeJS.ProcessEnv, notes: string[], base: string): Finding[] {
   const { settings, label } = jscpdSettings(root, globalDir);
   const out = mkdtempSync(join(tmpdir(), "code-hygiene-jscpd-"));
   try {
@@ -195,11 +208,13 @@ function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, global
       const { percentage, clones } = report.statistics.total;
       const threshold = typeof settings.threshold === "number" ? settings.threshold : undefined;
       if (threshold !== undefined && percentage > threshold) {
-        return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${clones} copies, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base origin/main to see the copies your change added.` }];
+        notes.push(...copyNotes(report.duplicates, rel));
+        return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${clones} copies, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base ${base} to see the copies your change added.` }];
       }
       if (clones > 0) {
         const n = `${clones} ${clones === 1 ? "copy" : "copies"} (${percentage}% duplicated lines)`;
-        notes.push(threshold === undefined ? `jscpd: ${n}; no threshold set. Run code-hygiene --base origin/main to see copies your change added.` : `jscpd: ${n}, within the threshold of ${threshold}%`);
+        notes.push(threshold === undefined ? `jscpd: ${n}; no threshold set. Run code-hygiene --base ${base} to see copies your change added.` : `jscpd: ${n}, within the threshold of ${threshold}%`);
+        notes.push(...copyNotes(report.duplicates, rel));
       }
       return [];
     }
@@ -219,7 +234,7 @@ function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, global
   }
 }
 
-function changedRanges(root: string, mode: Mode, base: string | undefined, env: NodeJS.ProcessEnv): Ranges {
+function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Ranges {
   if (mode === "staged") {
     const staged = git(["diff", "--cached", "--name-only", "-z"], root, env).split("\0").filter(Boolean);
     const unstaged = new Set(git(["diff", "--name-only", "-z"], root, env).split("\0").filter(Boolean));
@@ -227,10 +242,11 @@ function changedRanges(root: string, mode: Mode, base: string | undefined, env: 
     if (both.length) throw new SetupError(`unstaged changes in ${both.slice(0, 5).join(", ")}${both.length > 5 ? " and more" : ""}. --staged reads the files on disk, so stage them (git add) or check with --base instead.`);
     return addedLines(git([...GIT_DIFF, "--cached"], root, env));
   }
-  const ref = base ?? DEFAULT_BASE;
   const mb = run("git", ["merge-base", "--end-of-options", ref, "HEAD"], root, env);
   if (mb.status !== 0) throw new SetupError(`git merge-base ${ref} HEAD failed: ${mb.stderr.trim() || "no common commit"}`);
-  const ranges = addedLines(git([...GIT_DIFF, mb.stdout.trim()], root, env));
+  const mergeBase = mb.stdout.trim();
+  if (mergeBase === git(["rev-parse", "HEAD"], root, env).trim()) notes.push(`base ${ref} is at HEAD: only uncommitted lines were checked`);
+  const ranges = addedLines(git([...GIT_DIFF, mergeBase], root, env));
   for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"], root, env).split("\0").filter(Boolean)) ranges.set(f, [WHOLE_FILE]);
   return ranges;
 }
@@ -250,13 +266,15 @@ export function runHygiene(opts: Options): Report {
   const mode = opts.mode ?? "full";
   const globalDir = opts.globalDir ?? GLOBAL_DIR;
   const notes: string[] = [];
+  let base: string | undefined;
   try {
     const top = run("git", ["rev-parse", "--show-toplevel"], opts.cwd, env);
     if (top.status !== 0) throw new SetupError(`${opts.cwd} is not inside a git repository`);
     const root = top.stdout.trim();
-    const ranges = mode === "full" ? undefined : changedRanges(root, mode, opts.base, env);
+    const { disabled, base: repoBase } = readRepoConfig(root);
+    base = opts.base ?? repoBase ?? DEFAULT_BASE;
+    const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
     const files = ranges ? [...ranges.keys()].filter((f) => existsSync(join(root, f))) : undefined;
-    const disabled = readOptOut(root);
     const repoSg = join(root, "sgconfig.yml");
     if (existsSync(repoSg)) checkRepoSgconfig(repoSg);
 
@@ -267,22 +285,24 @@ export function runHygiene(opts: Options): Report {
       if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
       if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env));
     }
-    if (!disabled.has("duplicates")) findings.push(...duplicates(root, mode, ranges, globalDir, env, notes));
+    if (!disabled.has("duplicates")) findings.push(...duplicates(root, mode, ranges, globalDir, env, notes, base));
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
-    return { findings: sorted, errors: [], notes };
+    return mode === "base" ? { findings: sorted, errors: [], notes, base } : { findings: sorted, errors: [], notes };
   } catch (e) {
-    if (e instanceof SetupError) return { findings: [], errors: [e.message], notes };
+    if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
   }
 }
 
+const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+
 export function formatReport(r: Report): string {
   const lines = [
     ...r.errors.map((e) => `error: ${e}`),
-    ...r.findings.map((f) => `${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`),
-    ...r.notes.map((n) => `note: ${n}`),
+    ...r.findings.map((f) => printable(`${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`)),
+    ...r.notes.map((n) => `note: ${printable(n)}`),
   ];
   if (r.findings.length && !r.errors.length) lines.push(HOW_TO_REACT);
   return lines.join("\n");
@@ -336,7 +356,7 @@ function record(argv: string[], usage: string): number {
 }
 
 function main(argv: string[]): number {
-  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--json]   (--base defaults to origin/main)\n       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)";
+  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--json]   (--base defaults to base in .code-hygiene.json, else origin/main)\n       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)";
   if (argv[0] === "record") return record(argv.slice(1), usage);
   let mode: Mode = "full";
   let base: string | undefined;
@@ -369,7 +389,7 @@ function main(argv: string[]): number {
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
   const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
-  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length });
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length });
   return exit;
 }
 
