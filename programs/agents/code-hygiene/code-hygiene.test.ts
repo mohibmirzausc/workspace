@@ -693,7 +693,7 @@ describe("qlty smells", () => {
 
   it("notes renamed copies as similar code and leaves exact copies to jscpd", needsQlty, () => {
     const renamed = smells(runHygiene({ cwd: repo({ "src/a.ts": deep("route"), "src/b.ts": deep("other", "acc", "y") }), env: withQlty() }));
-    assert.ok(renamed.some((n) => /^smell: src\/a\.ts:\d+-\d+ \[similar-code\]/.test(n)), renamed.join("\n"));
+    assert.ok(renamed.some((n) => /^smell: src\/a\.ts:\d+-\d+ \[similar-code\] .* = src\/b\.ts:\d+-\d+$/.test(n)), renamed.join("\n"));
     const exact = smells(runHygiene({ cwd: repo({ "src/a.ts": deep("route"), "src/b.ts": deep("route") }), env: withQlty() }));
     assert.ok(!exact.some((n) => /\[(similar|identical)-code\]/.test(n)), exact.join("\n"));
   });
@@ -749,7 +749,9 @@ describe("qlty smells", () => {
   it("gives qlty only source files of the languages it checks", () => {
     const out = mkdtempSync(join(tmpdir(), "code-hygiene-probe-"));
     const qlty = fakeQlty(`find . -type f -not -path './.git/*' | sort > ${out}/files`);
-    runHygiene({ cwd: repo({ "src/a.ts": deep("route"), "lib/b.go": "package lib\n", "README.md": "# x\n", "flake.nix": "{ }\n" }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    const go = "package lib\n\nfunc B(a int) int {\n\tif a > 1 {\n\t\treturn a\n\t}\n\treturn 0\n}\n";
+    const nix = "{ pkgs }:\n{\n  a = 1;\n  b = 2;\n  c = 3;\n}\n";
+    runHygiene({ cwd: repo({ "src/a.ts": deep("route"), "lib/b.go": go, "README.md": "# x\n", "flake.nix": nix }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
     assert.deepEqual(readFileSync(join(out, "files"), "utf8").trim().split("\n"), ["./.qlty/qlty.toml", "./lib/b.go", "./src/a.ts"]);
   });
 
@@ -761,10 +763,70 @@ describe("qlty smells", () => {
       "src/skip/c.ts": deep("route"),
       "src/d.js": "export const d = 1;\n",
       "agents/evidence/b.ts": deep("route"),
-      ".jscpd.json": '{ "path": ["src"], "pattern": "**/*.ts", "ignore": ["src/skip/**"] }\n',
+      ".jscpd.json": '{ "path": ["src"], "pattern": "*.ts", "ignore": ["skip/**"] }\n',
     });
     runHygiene({ cwd: dir, env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
     assert.deepEqual(readFileSync(join(out, "files"), "utf8").trim().split("\n"), ["./src/a.ts"]);
+  });
+
+  it("never gives qlty a file outside the repo or ignored by git, even if .jscpd.json names it", () => {
+    const out = mkdtempSync(join(tmpdir(), "code-hygiene-probe-"));
+    const outside = mkdtempSync(join(tmpdir(), "code-hygiene-outside-"));
+    write(outside, { "secret.ts": deep("route") });
+    const qlty = fakeQlty(`find . -type f -not -path './.git/*' -not -path './.qlty/*' | sort > ${out}/files`);
+    const dir = repo({ "src/a.ts": deep("route"), ".gitignore": "gen/\n", ".jscpd.json": JSON.stringify({ path: ["src", "gen", outside], gitignore: false }) });
+    write(dir, { "gen/b.ts": deep("route") });
+    runHygiene({ cwd: dir, env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    assert.deepEqual(readFileSync(join(out, "files"), "utf8").trim().split("\n"), ["./src/a.ts"]);
+  });
+
+  it("skips test files in dot folders, as the copy check does", () => {
+    const out = mkdtempSync(join(tmpdir(), "code-hygiene-probe-"));
+    const qlty = fakeQlty(`find . -type f -not -path './.git/*' -not -path './.qlty/*' | sort > ${out}/files`);
+    runHygiene({ cwd: repo({ ".github/s/x.test.ts": deep("route"), ".github/s/y.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    assert.deepEqual(readFileSync(join(out, "files"), "utf8").trim().split("\n"), ["./.github/s/y.ts"]);
+  });
+
+  it("checks folders that qlty skips by default, such as config and db", needsQlty, () => {
+    const r = runHygiene({ cwd: repo({ "src/config/a.ts": deep("route") }), env: withQlty() });
+    assert.ok(smells(r).some((n) => n.startsWith("smell: src/config/a.ts:1-25 [function-complexity]")), smells(r).join("\n"));
+  });
+
+  it("names files with spaces and brackets as they are, also in base mode", needsQlty, () => {
+    const dir = repo({ "src/old.ts": "export const old = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "app/[slug]/a b.ts": deep("route") });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty() });
+    assert.ok(smells(r).some((n) => n.startsWith("smell: app/[slug]/a b.ts:1-25 [function-complexity]")), smells(r).join("\n"));
+  });
+
+  it("staged mode notes only smells on staged added lines", needsQlty, () => {
+    const dir = repo({ "src/old.ts": deep("oldRoute") });
+    write(dir, { "src/new.ts": deep("newRoute") });
+    git(dir, "add", "src/new.ts");
+    const files = smells(runHygiene({ cwd: dir, mode: "staged", env: withQlty() })).map((n) => n.split(":")[1]);
+    assert.deepEqual([...new Set(files)], [" src/new.ts"]);
+  });
+
+  it("change modes note file complexity only for a new file, not for an edit to a big old file", needsQlty, () => {
+    const big = `${deep("one")}\n${deep("two", "acc", "y")}`;
+    const dir = repo({ "src/old.ts": big });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/old.ts": big.replace('"="', '"=="'), "src/new.ts": big.replaceAll("one", "uno").replaceAll("two", "dos") });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const notes = smells(runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty() }));
+    assert.ok(notes.some((n) => /^smell: src\/new\.ts:\S+ \[file-complexity\]/.test(n)), notes.join("\n"));
+    assert.ok(!notes.some((n) => /^smell: src\/old\.ts:\S+ \[file-complexity\]/.test(n)), notes.join("\n"));
+    assert.ok(notes.some((n) => /^smell: src\/old\.ts:\S+ \[function-complexity\]/.test(n)), notes.join("\n"));
+  });
+
+  it("says plainly when the shell is already sandboxed", () => {
+    const qlty = fakeQlty("echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71");
+    const r = runHygiene({ cwd: repo({ "src/a.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    assert.match(r.notes.join("\n"), /^qlty smells not checked: this shell is already sandboxed, so qlty's no-network sandbox cannot start\. Not a failure; nothing to do\.$/m);
   });
 
   it("refuses a relative CODE_HYGIENE_QLTY", () => {
@@ -796,5 +858,18 @@ describe("qlty smells", () => {
     const log = scratchLog();
     cliWith({ CODE_HYGIENE_LOG: log, CODE_HYGIENE_QLTY: QLTY }, repo({ "src/a.ts": deep("route") }));
     assert.equal(logLines(log)[0].smells, 2);
+  });
+
+  it("the run log has smells null when qlty did not run", () => {
+    const log = scratchLog();
+    const env = cleanEnv();
+    delete env.CODE_HYGIENE_QLTY;
+    spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI], { cwd: repo({ "src/a.ts": deep("route") }), encoding: "utf8", env: { ...env, CODE_HYGIENE_LOG: log } });
+    assert.equal(logLines(log)[0].smells, null);
+  });
+
+  it("--json has the smells count", needsQlty, () => {
+    const out = cliWith({ CODE_HYGIENE_QLTY: QLTY }, repo({ "src/a.ts": deep("route") }), "--json");
+    assert.equal(JSON.parse(out.stdout).smells, 2);
   });
 });

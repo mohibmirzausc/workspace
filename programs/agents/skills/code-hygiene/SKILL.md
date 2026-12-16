@@ -1,6 +1,6 @@
 ---
 name: code-hygiene
-description: Use when writing or reviewing code, before opening a PR, when asked to check for copy-paste or duplicated code, or when a review finds a mistake that could come back. Runs the `code-hygiene` command, which uses jscpd (finds duplicated code) and ast-grep (structural search and project rules), explains how to read their output, and how to turn a review finding into a permanent ast-grep rule.
+description: Use when writing or reviewing code, before opening a PR, when asked to check for copy-paste or duplicated code, or when a review finds a mistake that could come back. Runs the `code-hygiene` command, which uses jscpd (finds duplicated code), ast-grep (structural search and project rules) and qlty smells (complexity notes), explains how to read their output, and how to turn a review finding into a permanent ast-grep rule.
 ---
 
 # Code hygiene: jscpd and ast-grep
@@ -11,6 +11,7 @@ Two deterministic tools are on PATH (installed by `home.nix`). They answer diffe
 |---|---|---|
 | `jscpd` | Which blocks of code are copies of each other? | No. It discovers copies. |
 | `ast-grep` | Where does this code pattern occur? Is this project rule broken? | Yes. You write the pattern. |
+| qlty smells (inside `code-hygiene` only) | Which functions are hard to read? Which copies were renamed? | No. Notes only, never a failure. |
 
 jscpd finds a problem nobody told it about. After you fix it, an ast-grep rule stops it from coming back.
 
@@ -26,7 +27,7 @@ change adds, against two layers of rules:
 It also reports any added lines that copy existing code, with both places. `--base` includes untracked files.
 `--staged` refuses files that also have unstaged edits: stage them, or use `--base`.
 
-- Exit 0: clean.
+- Exit 0: no findings. Notes (`note:` lines) may still be printed; they are not failures.
 - Exit 1: findings. Fix them. Findings are only on lines your change adds; old code is not yours.
 - Exit 2: setup error, not a finding. Read the message. If a tool or the script is missing, do not install it
   with npm, npx or brew: ask the user to run `~/src/workspace/install.sh` (or pull `~/src/workspace`), and say in
@@ -43,6 +44,20 @@ finding. Report the difference; do not pick one in silence.
 
 Plain `jscpd` still works for a quick look: `jscpd --silent --min-tokens 30 --max-lines 100000 src`. Nix needs
 `--formats-exts nix:nix`. Without `--max-lines`, jscpd skips files over 1000 lines.
+
+## Smells (qlty) are notes
+
+`note: smell: <file>:<start>-<end> [<check>] <message>` marks code that is hard to read: high complexity, deep
+nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` (a renamed copy; the note ends with
+`= <file>:<lines>` of the other copy).
+
+- With `--staged` or `--base`, the smells are on your new lines. Simplify them when that is cheap: split the
+  function, return early, name the condition, reuse the other copy. Mention any smell you leave in your report.
+- Do not refactor old code you did not touch unless the user asks. In full mode, smells are information.
+- `note: qlty smells not checked: ...` is not a failure. Hygiene was still checked: do not report it as
+  unchecked. (A sandboxed shell, Linux, or an old install can cause it.)
+- Never run qlty yourself, and do not install it: it is safe only inside code-hygiene's no-network sandbox. Do
+  not add `"smells"` to `disable` to make notes go away.
 
 ## Searching with ast-grep
 
