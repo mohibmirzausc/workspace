@@ -247,14 +247,49 @@ function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, ski
   }
 }
 
+function rustTestRegions(lines: string[]): [number, number][] {
+  const regions: [number, number][] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*#\[cfg\(test\)\]/.test(lines[i]!)) continue;
+    let depth = 0;
+    let opened = false;
+    let end = i;
+    for (let j = i + 1; j < lines.length; j++) {
+      end = j;
+      for (const ch of lines[j]!) {
+        if (ch === "{") [depth, opened] = [depth + 1, true];
+        else if (ch === "}") depth--;
+      }
+      if ((opened && depth <= 0) || (!opened && lines[j]!.includes(";"))) break;
+    }
+    regions.push([i + 1, end + 1]);
+  }
+  return regions;
+}
+
+function rustTests(root: string): (file: string, line: number) => boolean {
+  const cache = new Map<string, [number, number][]>();
+  return (file, line) => {
+    if (extname(file) !== ".rs") return false;
+    if (!cache.has(file)) {
+      const path = join(root, file);
+      cache.set(file, existsSync(path) ? rustTestRegions(readFileSync(path, "utf8").split("\n")) : []);
+    }
+    return cache.get(file)!.some(([a, b]) => a <= line && line <= b);
+  };
+}
+
 const relTo = (root: string) => (name: string) => (isAbsolute(name) ? relative(root, name) : name.replace(/^\.\//, ""));
 
 function duplicates(scan: CopyScan, root: string, mode: Mode, ranges: Ranges | undefined, notes: string[], base: string): Finding[] {
-  const { report, settings, label } = scan;
-  if (!report) return [];
+  const { settings, label } = scan;
+  if (!scan.report) return [];
+  const inTest = rustTests(root);
   const rel = relTo(root);
+  const report = { ...scan.report, duplicates: scan.report.duplicates.filter((c) => !(inTest(rel(c.firstFile.name), c.firstFile.start) && inTest(rel(c.secondFile.name), c.secondFile.start))) };
   if (mode === "full") {
-    const { percentage, clones } = report.statistics.total;
+    const { percentage } = report.statistics.total;
+    const clones = report.duplicates.length;
     const threshold = typeof settings.threshold === "number" ? settings.threshold : undefined;
     if (threshold !== undefined && percentage > threshold) {
       notes.push(...copyNotes(report.duplicates, rel));
@@ -271,7 +306,7 @@ function duplicates(scan: CopyScan, root: string, mode: Mode, ranges: Ranges | u
   for (const c of report.duplicates) {
     const sides: Place[] = [c.firstFile, c.secondFile].map((s) => ({ file: rel(s.name), start: s.start, end: s.end }));
     for (const [i, side] of sides.entries()) {
-      if (!ranges || !touches(ranges, side.file, side.start, side.end)) continue;
+      if (!ranges || !touches(ranges, side.file, side.start, side.end) || inTest(side.file, side.start)) continue;
       const other = sides[1 - i]!;
       findings.push({ layer: "duplicates", id: "duplicate", file: side.file, line: side.start, endLine: side.end, other, message: `lines ${side.start}-${side.end} copy ${other.file}:${other.start}-${other.end}; reuse it or share one helper` });
       break;
@@ -390,8 +425,9 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   const result = runQlty(qlty, files, root, onPath("git", env));
   if (typeof result === "string") return notChecked(result);
   const given = new Set(files);
+  const inTest = rustTests(root);
   const kept = result
-    .filter((x) => given.has(x.file) && keepSmell(x, ranges, root))
+    .filter((x) => given.has(x.file) && !inTest(x.file, x.start) && keepSmell(x, ranges, root))
     .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
   if (!kept.length) return 0;
   if (!ranges) {

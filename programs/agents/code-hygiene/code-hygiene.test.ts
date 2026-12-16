@@ -695,6 +695,100 @@ describe("folders a repo tells code-hygiene to skip", () => {
   });
 });
 
+describe("languages in the global copy check", () => {
+  const rs = (name: string) => `pub fn ${name}(items: &[String]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for item in items {
+        let key = item.trim().to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+`;
+  const inTests = (body: string) => `pub fn lib() -> u8 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+${body.replace(/^/gm, "    ")}
+}
+`;
+  const copyFiles = (r: ReturnType<typeof runHygiene>) => r.notes.filter((n) => n.startsWith("copy: ")).map((n) => n.replace(/:\d+-\d+/g, ""));
+
+  it("finds copies in TSX, JSX, Rust, Java, Kotlin and Elixir, not in Terraform", () => {
+    const ts = helper("topWords");
+    const java = `class A {\n${ts.replace(/export function (\w+)\(items: string\[\]\): Record<string, number>/, "static java.util.Map<String, Integer> $1(String[] items)")}}\n`;
+    const ex = (m: string) => `defmodule ${m} do\n  def top_words(items) do\n    items\n    |> Enum.map(&String.trim/1)\n    |> Enum.map(&String.downcase/1)\n    |> Enum.reject(&(&1 == ""))\n    |> Enum.frequencies()\n    |> Enum.sort_by(fn {_k, v} -> -v end)\n    |> Enum.take(10)\n    |> Enum.map(fn {k, v} -> %{word: k, count: v, share: v / length(items)} end)\n  end\nend\n`;
+    const tf = (n: string) => `resource "aws_s3_bucket" "${n}" {\n  bucket = "example-${n}"\n  tags = {\n    team = "platform"\n    env = "prod"\n    owner = "ops"\n    cost = "shared"\n  }\n  lifecycle {\n    prevent_destroy = true\n  }\n}\n`;
+    const dir = repo({
+      "ui/a.tsx": ts, "ui/b.tsx": helper("topTerms"),
+      "ui/c.jsx": ts.replace(/: [^,){]+/g, ""), "ui/d.jsx": helper("topThings").replace(/: [^,){]+/g, ""),
+      "rs/a.rs": rs("top_words"), "rs/b.rs": rs("top_terms"),
+      "java/A.java": java, "java/B.java": java.replace("class A", "class B"),
+      "kt/a.kt": ts.replace("export function", "fun"), "kt/b.kt": helper("topTerms").replace("export function", "fun"),
+      "ex/a.ex": ex("A"), "ex/b.ex": ex("B"),
+      "tf/a.tf": tf("a"), "tf/b.tf": tf("b"),
+    });
+    const files = copyFiles(runHygiene({ cwd: dir })).join("\n");
+    for (const f of ["ui/a.tsx", "ui/c.jsx", "rs/a.rs", "java/A.java", "kt/a.kt", "ex/a.ex"]) assert.match(files, new RegExp(f.replace(".", "\\.")), f);
+    assert.doesNotMatch(files, /\.tf/);
+  });
+
+  it("treats Rust #[cfg(test)] modules as tests: no copy notes for them in full mode", () => {
+    const dir = repo({ "src/a.rs": inTests(rs("top_words")), "src/b.rs": inTests(rs("top_terms")) });
+    const r = runHygiene({ cwd: dir });
+    assert.deepEqual(copyFiles(r), []);
+    assert.doesNotMatch(r.notes.join("\n"), /^jscpd: /m);
+  });
+
+  it("applies the Rust test rule only to .rs files", () => {
+    const withMarker = (name: string) => `export const doc = \`\n#[cfg(test)]\n\`\n${helper(name)}`;
+    const dir = repo({ "src/a.ts": withMarker("topWords"), "src/b.ts": withMarker("topTerms") });
+    assert.equal(copyFiles(runHygiene({ cwd: dir })).length, 1);
+  });
+
+  it("does not note smells inside a Rust test module", process.env.CODE_HYGIENE_QLTY ? {} : { skip: "CODE_HYGIENE_QLTY is not set" }, () => {
+    const deepRs = (name: string) => `pub fn ${name}(a: i32, b: i32, e: &[i32]) -> i32 {
+    let mut out = 0;
+    for x in e {
+        if *x > a {
+            if (b > 2 && a < 9) || (*x % 2 == 0 && b < 0) || (a < 0 && b < 0) {
+                for i in 0..b {
+                    if i % 3 == 0 {
+                        while out < 10 {
+                            if out % 2 == 0 { out += 1; } else if out % 3 == 0 { out += 2; } else { out += 3; }
+                        }
+                    } else if i % 5 == 0 { out -= 1; } else { out += i; }
+                }
+            } else if *x < 0 { out -= *x; } else { out += 1; }
+        } else { out -= 1; }
+    }
+    out
+}
+`;
+    const r = runHygiene({ cwd: repo({ "src/a.rs": `${inTests(deepRs("route_t"))}\n${deepRs("route")}` }), env: withQlty() });
+    const lines = smells(r);
+    assert.ok(lines.some((n) => /\[function-complexity\].*: route$/.test(n)), lines.join("\n"));
+    assert.ok(!lines.some((n) => /route_t$/.test(n)), lines.join("\n"));
+  });
+
+  it("--base does not report a copy added inside a Rust test module, but does outside it", () => {
+    const dir = repo({ "src/a.rs": rs("top_words") });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/t.rs": inTests(rs("top_terms")), "src/n.rs": `${inTests("fn helper() {}\n")}\n${rs("top_things")}` });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.deepEqual(r.findings.filter((f) => f.id === "duplicate").map((f) => f.file), ["src/n.rs"]);
+  });
+});
+
 describe("text report", () => {
   it("prints control characters in file names and notes as escapes", () => {
     const text = formatReport({
@@ -931,7 +1025,7 @@ describe("qlty smells", () => {
 
   it("full mode says when no file is in scope, so 0 smells is not read as clean", () => {
     const qlty = fakeQlty("");
-    const r = runHygiene({ cwd: repo({ "src/a.tsx": deep("route"), "run.sh": "echo a\necho b\necho c\necho d\necho e\necho f\n" }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
+    const r = runHygiene({ cwd: repo({ "src/a.rb": deep("route"), "run.sh": "echo a\necho b\necho c\necho d\necho e\necho f\n" }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
     assert.match(r.notes.join("\n"), /^qlty smells: no files in scope \(the copy check's files in a language qlty reads\)$/m);
   });
 

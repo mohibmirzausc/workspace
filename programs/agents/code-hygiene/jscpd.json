@@ -43,6 +43,26 @@
     ],
     "nix": [
       "nix"
+    ],
+    "tsx": [
+      "tsx"
+    ],
+    "jsx": [
+      "jsx"
+    ],
+    "rust": [
+      "rs"
+    ],
+    "java": [
+      "java"
+    ],
+    "kotlin": [
+      "kt",
+      "kts"
+    ],
+    "elixir": [
+      "ex",
+      "exs"
     ]
   },
   "gitignore": true,
