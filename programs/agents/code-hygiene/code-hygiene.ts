@@ -1,12 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
 export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; file: string; line: number; endLine?: number; other?: Place; message: string };
-export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; smells?: number };
 export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string };
 
 type Ranges = Map<string, [number, number][]>;
@@ -18,6 +18,11 @@ const OPT_OUT_FILE = ".code-hygiene.json";
 const OPT_OUT_KEYS = new Set(["disable", "base"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const COPY_NOTES_MAX = 50;
+const SMELL_NOTES_MAX = 50;
+const SMELL_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".go", ".py", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
+const SMELL_FILE_MAX = 1024 * 1024;
+const NO_NETWORK = "(version 1)(allow default)(deny network*)";
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 const JSCPD_KEYS = new Set(["path", "pattern", "ignore", "format", "formatsExts", "minTokens", "minLines", "maxLines", "maxSize", "threshold", "mode", "gitignore", "absolute", "ignorePattern", "noSymlinks", "skipLocal", "reporters", "silent", "output"]);
 const JSCPD_LIMITS = { maxLines: 100000, maxSize: "10mb" };
 const FILE_BATCH = 400;
@@ -234,6 +239,90 @@ function duplicates(root: string, mode: Mode, ranges: Ranges | undefined, global
   }
 }
 
+type Smell = { id: string; file: string; start: number; end: number; message: string };
+type Sarif = { runs?: { results?: { ruleId?: string; message?: { text?: string }; locations?: { physicalLocation?: { artifactLocation?: { uri?: string }; region?: { startLine?: number; endLine?: number } } }[] }[] }[] };
+
+function smellCandidates(root: string, globalDir: string, env: NodeJS.ProcessEnv): string[] {
+  const { settings, label } = jscpdSettings(root, globalDir);
+  const ignores = stringList(settings.ignore, label, "ignore");
+  const dirs = stringList(settings.path, label, "path").map((p) => (isAbsolute(p) ? relative(root, p) : p).replace(/^\.\//, "").replace(/\/+$/, ""));
+  const pattern = typeof settings.pattern === "string" ? settings.pattern : undefined;
+  const inScope = (f: string) => !dirs.length || dirs.some((d) => d === "" || d === "." || f === d || f.startsWith(`${d}/`));
+  return git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, env)
+    .split("\0")
+    .filter((f) => f && SMELL_EXTS.has(extname(f)) && inScope(f) && (!pattern || matchesGlob(f, pattern)) && !ignores.some((g) => matchesGlob(f, g)))
+    .filter((f) => {
+      const st = lstatSync(join(root, f), { throwIfNoEntry: false });
+      return st?.isFile() && st.size <= SMELL_FILE_MAX;
+    });
+}
+
+function runQlty(qlty: string, files: string[], root: string): Smell[] | string {
+  const work = mkdtempSync(join(tmpdir(), "code-hygiene-qlty-"));
+  try {
+    const tree = join(work, "tree");
+    for (const f of files) {
+      mkdirSync(dirname(join(tree, f)), { recursive: true });
+      copyFileSync(join(root, f), join(tree, f));
+    }
+    mkdirSync(join(tree, ".qlty"), { recursive: true });
+    writeFileSync(join(tree, ".qlty", "qlty.toml"), 'config_version = "0"\n');
+    const home = join(work, "home");
+    mkdirSync(home);
+    const env = { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: work, QLTY_TELEMETRY: "off" };
+    const init = spawnSync("git", ["init", "-q"], { cwd: tree, env, encoding: "utf8" });
+    if (init.status !== 0) return `git init failed: ${(init.stderr || "").trim()}`;
+    const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, qlty, "smells", "--all", "--sarif", "--no-upgrade-check"], { cwd: tree, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
+    if (r.error) return `could not run qlty: ${r.error.message}`;
+    if (r.status !== 0) return `qlty exited ${r.status}: ${(r.stderr || r.stdout).trim().split("\n").slice(-2).join(" ")}`;
+    const sarif = JSON.parse(r.stdout) as Sarif;
+    return (sarif.runs?.[0]?.results ?? []).flatMap((x) => {
+      const loc = x.locations?.[0]?.physicalLocation;
+      const file = loc?.artifactLocation?.uri;
+      const start = loc?.region?.startLine;
+      if (!x.ruleId || !file || !start) return [];
+      return [{ id: x.ruleId.replace(/^qlty:/, ""), file, start, end: loc?.region?.endLine ?? start, message: x.message?.text ?? "" }];
+    });
+  } catch (e) {
+    return `could not read qlty output: ${(e as Error).message}`;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+function smellNotes(root: string, ranges: Ranges | undefined, globalDir: string, env: NodeJS.ProcessEnv, notes: string[]): number | undefined {
+  const qlty = env.CODE_HYGIENE_QLTY;
+  if (!qlty || !isAbsolute(qlty)) {
+    notes.push("qlty smells not checked: CODE_HYGIENE_QLTY is not set to an absolute path (the code-hygiene wrapper sets it)");
+    return undefined;
+  }
+  if (process.platform !== "darwin" || !existsSync(SANDBOX_EXEC)) {
+    notes.push("qlty smells not checked: qlty runs only inside the macOS no-network sandbox, which this machine does not have");
+    return undefined;
+  }
+  const files = smellCandidates(root, globalDir, env);
+  if (!files.length || (ranges && !files.some((f) => ranges.has(f)))) return 0;
+  const result = runQlty(qlty, files, root);
+  if (typeof result === "string") {
+    notes.push(`qlty smells not checked: ${result}`);
+    return undefined;
+  }
+  const kept = result
+    .filter((x) => x.id !== "identical-code" && (!ranges || touches(ranges, x.file, x.start, x.end)))
+    .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
+  if (!kept.length) return 0;
+  if (!ranges) {
+    const byRule = new Map<string, number>();
+    for (const x of kept) byRule.set(x.id, (byRule.get(x.id) ?? 0) + 1);
+    const fileCount = new Set(kept.map((x) => x.file)).size;
+    const rules = [...byRule].sort(([a], [b]) => a.localeCompare(b)).map(([id, n]) => `${id} ${n}`).join(", ");
+    notes.push(`qlty smells: ${kept.length} in ${fileCount} ${fileCount === 1 ? "file" : "files"} (${rules})`);
+  }
+  notes.push(...kept.slice(0, SMELL_NOTES_MAX).map((x) => `smell: ${x.file}:${x.start}-${x.end} [${x.id}] ${x.message}`));
+  if (kept.length > SMELL_NOTES_MAX) notes.push(`and ${kept.length - SMELL_NOTES_MAX} more smells`);
+  return kept.length;
+}
+
 function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Ranges {
   if (mode === "staged") {
     const staged = git(["diff", "--cached", "--name-only", "-z"], root, env).split("\0").filter(Boolean);
@@ -286,10 +375,11 @@ export function runHygiene(opts: Options): Report {
       if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env));
     }
     if (!disabled.has("duplicates")) findings.push(...duplicates(root, mode, ranges, globalDir, env, notes, base));
+    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, globalDir, env, notes);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
-    return mode === "base" ? { findings: sorted, errors: [], notes, base } : { findings: sorted, errors: [], notes };
+    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(smells === undefined ? {} : { smells }) };
   } catch (e) {
     if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
@@ -308,7 +398,7 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
-type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null };
+type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null };
 
 const absolute = (path: string | undefined) => (path && isAbsolute(path) ? path : undefined);
 
@@ -389,7 +479,7 @@ function main(argv: string[]): number {
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
   const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
-  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length });
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null });
   return exit;
 }
 

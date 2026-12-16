@@ -9,6 +9,7 @@
 
 - **ast-grep** runs the rules: first the global set (`sgconfig.yml` here), then the repo's `sgconfig.yml` if it has one. The repo's rule tests (`ast-grep test`) must pass, or the run is a setup error.
 - **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum; tests (including Go `*_test.go` and Python `test_*.py`/`*_test.py`), fixtures, generated files, `.worktrees/` and git-ignored files are skipped). Files of any length are scanned: jscpd's own default skips files over 1000 lines, so `maxLines` and `maxSize` are raised unless the repo sets them.
+- **qlty smells** (notes only, never a failure) report functions and files that are hard to read: complexity, deep nesting, long `&&`/`||` chains, many parameters or returns, and renamed copies that jscpd misses. See "Structure notes (qlty)" below.
 - The rules check TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`), not `.tsx`. They catch the usual ways to write each call, not every one: a value passed through a variable or a namespace import (`cp.exec`) can get past them.
 
 The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` live from `~/src/workspace`, so a rule change here reaches every agent when the main checkout is pulled. jscpd and ast-grep also come from `home.nix`.
@@ -28,7 +29,7 @@ The text report prints control characters in file names and notes as `\xNN`. `--
 
 Each check run adds one JSON line to `~/.local/state/code-hygiene/runs.jsonl` (under `$XDG_STATE_HOME` if it is an absolute path), so we can see which agents use the tool. `--help` and usage errors are not logged. Fields:
 
-- `time`, `source` (`code-hygiene`, or the gate name), `mode` and `base`, `exit`, `findings` (`null` on a setup error), `cwd`.
+- `time`, `source` (`code-hygiene`, or the gate name), `mode` and `base`, `exit`, `findings` (`null` on a setup error), `smells` (`null` when qlty did not run), `cwd`.
 - `harness` (`claude` when `CLAUDECODE` is set, else `pi` when `PI_CODING_AGENT` is set), `agent` (`MEM_AGENT`), `session` (Claude: `MEM_SESSION`, else `CLAUDE_CODE_SESSION_ID`; Pi: `PI_SESSION_ID`, else `MEM_SESSION`), `parent` (`PI_SUBAGENT_PARENT_SESSION`, for a Pi subagent). A Pi subagent inherits its parent's `MEM_AGENT`; `session` and `parent` tell them apart.
 
 - A repo gate that calls jscpd and ast-grep itself adds its line with `code-hygiene record --source <gate name> --exit <code>` (`mode` and `findings` are then `null`).
@@ -46,7 +47,19 @@ code-hygiene runs in repos that other people wrote, so it does not trust their c
 - A rule that a repo copies from the global layer is reported once.
 - `.code-hygiene.json` may set `base`, the branch that `--base` compares with when no ref is given (for a repo whose work is not on `main`, for example `"base": "origin/onboarding"`). It must be a plain ref name: letters, digits, `.`, `_`, `/` and `-`, not starting with `.`, `/` or `-`, and without `..`. Names ending in `HEAD` are refused. The JSON report (`base`) and the run log name the base that was used. When the base is at HEAD (for example the current branch), the report says that only uncommitted lines were checked.
 
-## Switching off a global rule in one repo
+## Structure notes (qlty)
+
+code-hygiene runs `qlty smells` from the Nix package `programs/qlty` (qlty CLI, BSL 1.1). Its findings are **notes**: they never change the exit code. Rule: qlty runs fully offline.
+
+- The wrapper sets `CODE_HYGIENE_QLTY` to the store path. qlty is not on PATH, so nothing else runs it by accident. Do not run the binary by hand: unsandboxed, qlty sends telemetry by default.
+- qlty runs only inside `sandbox-exec` with all network denied, with an environment of only `PATH`, a temporary `HOME` and `TMPDIR`, and `QLTY_TELEMETRY=off`, plus `--no-upgrade-check`. Without the macOS sandbox (Linux), or without `CODE_HYGIENE_QLTY`, the report says `qlty smells not checked`.
+- qlty reads its config only from `<git root>/.qlty/qlty.toml`, so code-hygiene copies the files into a temporary git folder with its own config and deletes it afterwards. Nothing is written into the checked repo.
+- Files: the same scope as the copy check (the repo's `.jscpd.json` `path`, `pattern` and `ignore`, else the global `jscpd.json`), limited to the languages qlty parses (TS, JS, Go, Python, Rust, Java, Kotlin, Ruby, PHP, Swift, Scala, C#, C, C++). Not bash or Nix. Files over 1 MB are skipped.
+- Checks and limits (qlty defaults, fire at the limit or more): function complexity (cognitive) 18, file complexity 50, nesting 5, boolean operators 4, parameters 6, returns 6, similar code 15 lines. Exact copies are left to jscpd.
+- Full mode prints a count by check and up to 50 `smell:` lines. `--staged` and `--base` print only smells whose lines touch added lines.
+- The run log's `smells` field counts them (`null` when not checked).
+
+
 
 Add `.code-hygiene.json` to the repo root:
 
@@ -54,7 +67,7 @@ Add `.code-hygiene.json` to the repo root:
 { "disable": ["no-eval"] }
 ```
 
-`"duplicates"` in the list switches off jscpd. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
+`"duplicates"` in the list switches off jscpd, and `"smells"` switches off qlty. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
 
 ## Adding a rule
 
@@ -69,4 +82,4 @@ A repo rule moves here when it names no project paths or helpers, works for the 
 
 ## Tests
 
-`node --test programs/agents/code-hygiene/code-hygiene.test.ts` with jscpd and ast-grep on PATH. The tests build throwaway git repos in the temp folder, and also run the global rules' own `ast-grep test`.
+`node --test programs/agents/code-hygiene/code-hygiene.test.ts` with jscpd and ast-grep on PATH, and `CODE_HYGIENE_QLTY` set to the Nix qlty (without it the tests that need the real qlty are skipped). The tests build throwaway git repos in the temp folder, and also run the global rules' own `ast-grep test`.

@@ -5,6 +5,9 @@ let
   htmlPagesServer = pkgs.callPackage ./programs/html-pages-server { };
   htmlPagesDir = "${config.home.homeDirectory}/html-pages";
 
+  qltyForCodeHygiene = lib.optionalString pkgs.stdenv.isDarwin
+    "export CODE_HYGIENE_QLTY=${pkgs.callPackage ./programs/qlty { }}/libexec/qlty/qlty";
+
   # One global instructions file per harness, assembled from
   # programs/agents/instructions/: shared.md first, then <harness>.md. An empty
   # (or missing) harness file adds nothing. See
@@ -152,6 +155,7 @@ in
         echo "error: $script is missing. Ask the user to pull ~/src/workspace main. Code hygiene was not checked." >&2
         exit 2
       fi
+      ${qltyForCodeHygiene}
       exec ${nodejs}/bin/node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$script" "$@"
     '')
     # direnv already configured in programs.direnv
