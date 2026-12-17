@@ -578,7 +578,7 @@ function dedupe(findings: Finding[]): Finding[] {
   });
 }
 
-const GO_TEST_FILE = /_test\.go$/;
+const GO_NOT_CHECKED = /(^|\/)(vendor|testdata)\/|_test\.go$/;
 
 type DeadcodeJson = { Name: string; Funcs: { Name: string; Position: { File: string; Line: number }; Generated: boolean }[] | null }[] | null;
 
@@ -588,13 +588,15 @@ function runDeadcode(deadcode: string, go: string, dir: string, env: NodeJS.Proc
   const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, deadcode, "-test", "-json", "./..."], { cwd: dir, env: childEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
   if (r.error) return `could not run deadcode: ${r.error.message}`;
   if (r.status === 71 && /sandbox_apply/.test(r.stderr ?? "")) return "this shell is already sandboxed, so deadcode's no-network sandbox cannot start. Not a failure; nothing to do.";
-  const last = (r.stderr || r.stdout).trim().split("\n").at(-1) ?? "";
-  if (r.status !== 0) return /no main packages/.test(last) ? "no main package or test to start from" : `deadcode exited ${r.status}: ${last}`;
+  const lines = (r.stderr || r.stdout).trim().split("\n");
+  const first = lines[0] ?? "";
+  const last = lines.at(-1) ?? "";
+  if (r.status !== 0) return /no main packages/.test(last) ? "no main package or test to start from" : `deadcode exited ${r.status}: ${first === last ? last : `${first} … ${last}`}`;
   try {
     const packages = (JSON.parse(r.stdout) as DeadcodeJson) ?? [];
     return packages.flatMap((p) =>
       (p.Funcs ?? [])
-        .filter((f) => !f.Generated && (p.Name === "main" || /^[a-z_]/.test(f.Name.split(".").at(-1) ?? "")))
+        .filter((f) => !f.Generated && (p.Name === "main" || !/^\p{Lu}/u.test(f.Name.split(".").at(-1) ?? "")))
         .map((f) => ({ file: isAbsolute(f.Position.File) ? relative(dir, f.Position.File) : f.Position.File, line: f.Position.Line, name: f.Name })),
     );
   } catch (e) {
@@ -605,7 +607,7 @@ function runDeadcode(deadcode: string, go: string, dir: string, env: NodeJS.Proc
 type NoteContext = { root: string; ranges: Ranges | undefined; env: NodeJS.ProcessEnv; notes: string[]; details: Details };
 
 function goScope(ctx: NoteContext, skip: (f: string) => boolean): { goFiles: Set<string>; modules: string[] } {
-  const tracked = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env).split("\0").filter((f) => f && !GO_TEST_FILE.test(f) && !skip(f));
+  const tracked = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env).split("\0").filter((f) => f && !GO_NOT_CHECKED.test(f) && !skip(f));
   return { goFiles: new Set(tracked.filter((f) => f.endsWith(".go"))), modules: tracked.filter((f) => basename(f) === "go.mod").map((f) => dirname(f)) };
 }
 
@@ -619,7 +621,12 @@ function deadcodeTools(env: NodeJS.ProcessEnv): { deadcode: string; go: string }
 
 function noteDead(found: DeadFunc[], ranges: Ranges | undefined, notes: string[]) {
   const files = new Set(found.map((d) => d.file)).size;
-  notes.push(`deadcode: ${counted(found.length, "unreachable function", "unreachable functions")} in ${counted(files, "file", "files")} (nothing calls them: remove them, or call them if they should run)`);
+  const what = counted(found.length, "unreachable function", "unreachable functions");
+  notes.push(
+    ranges
+      ? `deadcode: ${what} in ${counted(files, "file you changed", "files you changed")} (delete those your change made dead, or call them if they should run)`
+      : `deadcode: ${what} in ${counted(files, "file", "files")} (information: delete one only if your change made it dead or the user asks)`,
+  );
   const max = ranges ? CHANGE_SMELL_NOTES_MAX : FULL_NOTES_MAX;
   notes.push(...found.slice(0, max).map((d) => `dead: ${d.file}:${d.line} ${d.name}`));
   if (found.length > max) notes.push(`and ${counted(found.length - max, "more dead function", "more dead functions")}; --json lists all`);
@@ -628,7 +635,7 @@ function noteDead(found: DeadFunc[], ranges: Ranges | undefined, notes: string[]
 function deadcodeNotes(ctx: NoteContext, skip: (f: string) => boolean): number | undefined {
   const { goFiles, modules } = goScope(ctx, skip);
   const wanted = (f: string) => goFiles.has(f) && (!ctx.ranges || ctx.ranges.has(f));
-  const owner = (f: string) => modules.filter((m) => m === "." || f.startsWith(`${m}/`)).sort((a, b) => b.length - a.length)[0];
+  const owner = (f: string) => modules.filter((m) => m !== "." && f.startsWith(`${m}/`)).sort((a, b) => b.length - a.length)[0] ?? (modules.includes(".") ? "." : undefined);
   const toCheck = modules.filter((m) => [...goFiles].some((f) => owner(f) === m && wanted(f))).sort();
   if (!toCheck.length) return undefined;
   const tools = deadcodeTools(ctx.env);
@@ -637,15 +644,20 @@ function deadcodeNotes(ctx: NoteContext, skip: (f: string) => boolean): number |
     return undefined;
   }
   const found: DeadFunc[] = [];
+  let checked = 0;
   for (const m of toCheck) {
     const result = runDeadcode(tools.deadcode, tools.go, join(ctx.root, m), ctx.env);
-    if (typeof result === "string") ctx.notes.push(`deadcode not checked in ${m === "." ? "the repo root" : m}: ${result}`);
-    else found.push(...result.map((d) => ({ ...d, file: m === "." ? d.file : `${m}/${d.file}` })).filter((d) => wanted(d.file) && owner(d.file) === m));
+    if (typeof result === "string") {
+      ctx.notes.push(`deadcode not checked in ${m === "." ? "the repo root" : m}: ${result}`);
+      continue;
+    }
+    checked++;
+    found.push(...result.map((d) => ({ ...d, file: m === "." ? d.file : `${m}/${d.file}` })).filter((d) => wanted(d.file) && owner(d.file) === m));
   }
   found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   ctx.details.dead.push(...found);
   if (found.length) noteDead(found, ctx.ranges, ctx.notes);
-  return found.length;
+  return checked ? found.length : undefined;
 }
 
 export function runHygiene(opts: Options): Report {

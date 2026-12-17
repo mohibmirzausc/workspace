@@ -71,7 +71,8 @@ nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` 
 `note: dead: <file>:<line> <name>` is an unexported Go function that no `main` package and no test reaches.
 
 - With `--staged` or `--base`, it is in a Go file you changed. If your change made it dead (you removed or replaced
-  its caller), delete it. If it should run, call it. Mention any you leave.
+  its caller), delete it. If it should run, call it. Old dead functions that were already there stay unless the user
+  asks. Mention any you leave.
 - In full mode it is information: do not delete old code you did not touch unless the user asks.
 - `deadcode not checked: …` is not a failure; hygiene was still checked.
 
