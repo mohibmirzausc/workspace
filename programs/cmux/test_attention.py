@@ -154,36 +154,25 @@ class Mapping(unittest.TestCase):
         self.assertIsNone(m["t1"]["ws"])
 
 
-class Terminals(unittest.TestCase):
-    def test_terminal_to_workspace(self):
-        t = snap(("W1", "A", [("A", "a", "default")]), terminals=[("term1", "A"), ("term2", "A")])
-        self.assertEqual(a.terminal_workspaces(t), {"term1": "A", "term2": "A"})
-        self.assertEqual(a.terminal_workspaces(None), {})
-        self.assertEqual(a.terminal_workspaces({"terminals": [None, {"id": "t", "tab_id": "nope"}]}), {})
+class Attention(unittest.TestCase):
+    QUEUE = {"queue": [{"kind": "blocked", "workspace_id": "A"}, {"kind": "requested", "workspace_id": "B"},
+                       {"kind": "done", "workspace_id": "C"}, {"kind": "notification", "workspace_id": "D"},
+                       {"kind": "done", "workspace_id": "A"}, {"kind": "blocked", "workspace_id": "gone"},
+                       None, {"kind": "blocked"}, {"kind": "blocked", "workspace_id": ["A"]}]}
 
+    def test_act_kinds_need_the_person_the_rest_are_finished(self):
+        need, done = a.attention_workspaces(self.QUEUE, {"A", "B", "C", "D"})
+        self.assertEqual(need, {"A", "B"})
+        self.assertEqual(done, {"C", "D"})
 
-class Waiting(unittest.TestCase):
-    def test_blocked_agents_on_live_workspaces(self):
-        agents = [{"workspace_id": "A", "state": "blocked"}, {"workspace_id": "B", "state": "working"},
-                  {"workspace_id": "C", "state": "idle", "status": "blocked"},
-                  {"workspace_id": "D", "state": "idle"},
-                  {"workspace_id": "gone", "state": "blocked"}, None, {"state": "blocked"}]
-        self.assertEqual(a.waiting_workspaces(agents, {"A", "B", "C", "D"}), {"A", "C"})
+    def test_items_and_bare_list_shapes(self):
+        entries = self.QUEUE["queue"]
+        self.assertEqual(a.attention_workspaces({"items": entries}, {"A", "C"}), ({"A"}, {"C"}))
+        self.assertEqual(a.attention_workspaces(entries, {"A", "C"}), ({"A"}, {"C"}))
 
-    def test_malformed(self):
-        for agents in (None, {}, "x", [3]):
-            self.assertEqual(a.waiting_workspaces(agents, {"A"}), set())
-
-
-class Unread(unittest.TestCase):
-    def test_only_unread_on_live_workspaces(self):
-        notes = [{"terminal_id": "tA", "unread": True}, {"terminal_id": "tB", "unread": False},
-                 {"terminal_id": "tD", "unread": False},
-                 {"terminal_id": "tGone", "unread": True}, None, {"unread": True},
-                 {"workspace_id": "B", "unread": True}]
-        terms = {"tA": "A", "tB": "B", "tD": "D", "tGone": "gone"}
-        self.assertEqual(a.unread_workspaces(notes, terms, {"A", "B", "D"}), {"A", "B"})
-        self.assertEqual(a.unread_workspaces(None, terms, {"A"}), set())
+    def test_garbage(self):
+        for q in (None, {}, "x", [3], {"queue": None}, {"queue": {"items": None}}):
+            self.assertEqual(a.attention_workspaces(q, {"A"}), (set(), set()))
 
 
 class Summary(unittest.TestCase):
@@ -267,37 +256,23 @@ class Hook(unittest.TestCase):
 
 
 class Jump(unittest.TestCase):
-    NOTES = [
-        {"terminal_id": "tA", "unread": True, "created_at_ms": "1000"},
-        {"terminal_id": "tA2", "unread": True, "created_at_ms": "2000"},
-        {"terminal_id": "tA", "unread": False, "created_at_ms": "3000"},
-        {"terminal_id": "tB", "unread": True, "created_at_ms": "4000"},
-    ]
-    TERMS = {"tA": "A", "tA2": "A2", "tB": "B"}
-
-    def test_newest_unread(self):
-        self.assertEqual(a.pick_notification(self.NOTES, self.TERMS, {"A", "A2"}), "A2")
-        self.assertEqual(a.pick_notification(self.NOTES, self.TERMS), "B")
-        self.assertIsNone(a.pick_notification(self.NOTES, self.TERMS, {"C"}))
-        self.assertIsNone(a.pick_notification(None, self.TERMS))
-
-    def test_waiting_without_unread_goes_to_its_window(self):
-        state = {"workspaces": {"A": {"window": "W1", "ws": 8}, "B": {"window": "W2", "ws": 3},
-                                "C": {"window": None, "ws": 1}},
-                 "need": {"workspaces": ["A", "B", "C", "gone"]}}
-        self.assertEqual(a.pick_waiting(state), ("W2", "B"))
-        self.assertIsNone(a.pick_waiting({"need": {"workspaces": []}}))
-        self.assertIsNone(a.pick_waiting(None))
-        self.assertIsNone(a.pick_waiting({"need": [], "workspaces": []}))
-
-    def test_jump_order(self):
-        state = {"workspaces": {"A": {"window": "W1", "ws": 8}, "Z": {"window": "W9", "ws": 2}},
-                 "need": {"workspaces": ["A", "Z"]}}
-        self.assertEqual(a.jump_target(state, self.NOTES, self.TERMS), "A")
-        state["need"]["workspaces"] = ["Z"]
-        self.assertEqual(a.jump_target(state, self.NOTES, self.TERMS), "Z")
-        self.assertEqual(a.jump_target({}, self.NOTES, self.TERMS), "B")
-        self.assertIsNone(a.jump_target(None, [], {}))
+    def test_jump_asks_cmux_for_the_next_attention_target_and_focuses_it(self):
+        d = tempfile.mkdtemp(prefix="attention-test-")
+        log = os.path.join(d, "argv")
+        fake = os.path.join(d, "cmux")
+        with open(fake, "w") as fh:
+            fh.write(f'#!/bin/sh\necho "$*" >> {log}\nexit 0\n')
+        os.chmod(fake, 0o755)
+        old = a.CMUX
+        try:
+            a.CMUX = fake
+            self.assertEqual(a.jump(), 0)
+            a.CMUX = os.path.join(d, "missing")
+            self.assertEqual(a.jump(), 1)
+        finally:
+            a.CMUX = old
+        with open(log) as fh:
+            self.assertEqual(fh.read().strip(), "attention next --focus")
 
 
 class Debounce(unittest.TestCase):

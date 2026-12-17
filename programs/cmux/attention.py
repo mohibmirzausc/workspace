@@ -169,6 +169,8 @@ def workspace_labels(ow_workspaces):
 
 
 def _dicts(value):
+    if isinstance(value, dict):
+        value = value.get("items")
     return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
@@ -176,16 +178,6 @@ def _state(snap):
     extra = snap.get("extra") if isinstance(snap, dict) else None
     st = extra.get("state") if isinstance(extra, dict) else None
     return st if isinstance(st, dict) else {}
-
-
-def terminal_workspaces(snap):
-    """{terminal id: workspace id} from a 2.0 session snapshot."""
-    snap = snap if isinstance(snap, dict) else {}
-    screen_ws = {s["id"]: s.get("workspace_id") for s in _dicts(snap.get("screens")) if s.get("id")}
-    pane_ws = {p["id"]: screen_ws.get(p.get("screen_id")) for p in _dicts(snap.get("panes")) if p.get("id")}
-    tab_ws = {t["id"]: pane_ws.get(t.get("pane_id")) for t in _dicts(snap.get("tabs")) if t.get("id")}
-    return {t["id"]: tab_ws[t.get("tab_id")] for t in _dicts(snap.get("terminals"))
-            if t.get("id") and isinstance(tab_ws.get(t.get("tab_id")), str)}
 
 
 def window_titles(snap):
@@ -256,26 +248,20 @@ def map_workspaces(snap, ow_windows, ow_workspaces, cg):
     return out
 
 
-WAITING_STATES = {"blocked"}
+ACT_KINDS = {"requested", "blocked"}
 
 
-def waiting_workspaces(agents, live):
-    """cmux workspace ids with an agent blocked on the person (2.0's
-    `terminal list --agents`: blocked, done, working, idle, unknown, ended)."""
-    return {g["workspace_id"] for g in _dicts(agents)
-            if (g.get("state") in WAITING_STATES or g.get("status") in WAITING_STATES)
-            and g.get("workspace_id") in live}
-
-
-def _workspace_of(note, terminals):
-    ws = note.get("workspace_id")
-    return ws if isinstance(ws, str) else terminals.get(note.get("terminal_id"))
-
-
-def unread_workspaces(notifications, terminals, live):
-    """cmux workspace ids with at least one unread notification."""
-    return {_workspace_of(n, terminals) for n in _dicts(notifications)
-            if n.get("unread") is True and _workspace_of(n, terminals) in live}
+def attention_workspaces(queue, live):
+    """(need, done): workspace ids from `cmux attention list`. need: the
+    person must act (a request, a blocked agent or program); done: the rest
+    (a finished turn nobody viewed, an unread notification)."""
+    entries = _dicts(queue.get("queue", queue) if isinstance(queue, dict) else queue)
+    need, done = set(), set()
+    for e in entries:
+        ws = e.get("workspace_id")
+        if isinstance(ws, str) and ws in live:
+            (need if e.get("kind") in ACT_KINDS else done).add(ws)
+    return need, done - need
 
 
 def format_keys(numbers, unplaced=False):
@@ -349,8 +335,7 @@ def compute(previous=None):
     snap = run_json([CMUX, "--json", "session", "snapshot"], 5)
     if not isinstance(snap, dict):
         return None
-    agents = run_json([CMUX, "--json", "terminal", "list", "--agents"], 5)
-    notifications = run_json([CMUX, "--json", "notification", "list", "--limit", "256"], 5)
+    queue = run_json([CMUX, "--json", "attention", "list"], 5)
     ow_windows = omniwm("windows", 3, "--fields", "id,window-id,app,title,workspace")
     ow_workspaces = omniwm("workspaces", 3)
     cg = inventory.live_titles() if inventory else {}
@@ -360,10 +345,8 @@ def compute(previous=None):
         for wid, m in mapping.items():
             if wid in old and m["ws"] is None:
                 mapping[wid] = old[wid]
-    live = set(mapping)
-    need = waiting_workspaces(agents, live)
-    unread = unread_workspaces(notifications, terminal_workspaces(snap), live)
-    return summarize(mapping, need, unread)
+    need, done = attention_workspaces(queue, set(mapping))
+    return summarize(mapping, need, need | done)
 
 
 def write_state(state):
@@ -602,63 +585,13 @@ def daemon():
 # jump (Caps+U and the bar's bell)
 # ---------------------------------------------------------------------------
 
-def pick_notification(notifications, terminals, among=None):
-    """The workspace of the newest unread notification, only among the given
-    workspaces when `among` is set."""
-    best = None
-    for n in _dicts(notifications):
-        ws = _workspace_of(n, terminals)
-        if n.get("unread") is not True or not isinstance(ws, str) or (among is not None and ws not in among):
-            continue
-        at = str(n.get("created_at_ms") or "")
-        at = int(at) if at.isdigit() else 0
-        if best is None or at > best[0]:
-            best = (at, ws)
-    return best[1] if best else None
-
-
-def pick_waiting(state):
-    """(cmux window, workspace) of a waiting session, lowest OmniWM workspace
-    first, for when none of the waiting sessions has an unread notification
-    (you glanced at it but did not answer)."""
-    st = state if isinstance(state, dict) else {}
-    spots = st.get("workspaces") if isinstance(st.get("workspaces"), dict) else {}
-    need = ((st.get("need") or {}).get("workspaces") or []) if isinstance(st.get("need"), dict) else []
-    found = [(spots[w].get("ws") or 99, w, spots[w].get("window")) for w in need
-             if isinstance(w, str) and isinstance(spots.get(w), dict)
-             and isinstance(spots[w].get("window"), str)]
-    if not found:
-        return None
-    _, ws, win = min(found)
-    return win, ws
-
-
-def jump_target(state, notifications, terminals):
-    """The workspace Caps+U goes to: a waiting session's newest unread
-    notification, else any waiting session, else the newest unread one."""
-    st = state if isinstance(state, dict) else {}
-    need = set(((st.get("need") or {}).get("workspaces")) or []) if isinstance(st.get("need"), dict) else set()
-    target = pick_notification(notifications, terminals, need) if need else None
-    if not target and need:
-        spot = pick_waiting(st)
-        target = spot[1] if spot else None
-    return target or pick_notification(notifications, terminals)
-
-
 def jump():
-    """Go to a session that is waiting for me, else to the latest unread one.
-
-    Focusing the cmux workspace brings its window forward, and OmniWM follows
-    focus to its workspace.
-    """
+    """Go to what needs me most: cmux 2.0's own attention order (blocked
+    agents and requests first, then errors, finished turns, other unread).
+    Focusing it brings its window forward, and OmniWM follows focus."""
     try:
-        notes = run_json([CMUX, "--json", "notification", "list", "--limit", "256"], 3)
-        terminals = terminal_workspaces(run_json([CMUX, "--json", "session", "snapshot"], 3))
-        target = jump_target(read_json(STATE_FILE), notes, terminals)
-        if not target:
-            return 1
-        return 0 if subprocess.run([CMUX, "workspace", target, "focus"], capture_output=True, timeout=5).returncode == 0 else 1
-    except (OSError, ValueError, subprocess.SubprocessError):
+        return subprocess.run([CMUX, "attention", "next", "--focus"], capture_output=True, timeout=5).returncode
+    except (OSError, subprocess.SubprocessError):
         return 1
 
 
