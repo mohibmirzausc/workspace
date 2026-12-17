@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
@@ -10,9 +10,11 @@ export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; fil
 export type CopyPair = Place & { other: Place };
 export type Smell = { id: string; file: string; start: number; end: number; message: string; other?: Place };
 export type DeadFunc = { file: string; line: number; name: string };
-export type Details = { copies: CopyPair[]; smells: Smell[]; dead: DeadFunc[] };
-export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; dead?: number; details?: Details };
-export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean };
+export type LintIssue = { tool: Linter; file: string; line: number; code: string; level: string; message: string };
+type Linter = "shellcheck" | "hadolint";
+export type Details = { copies: CopyPair[]; smells: Smell[]; dead: DeadFunc[]; lint: LintIssue[] };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; dead?: number; lint?: number; details?: Details };
+export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean; lintTimeoutMs?: number };
 
 type Ranges = Map<string, [number, number][]>;
 type Clone = { firstFile: { name: string; start: number; end: number }; secondFile: { name: string; start: number; end: number } };
@@ -704,12 +706,147 @@ function deadcodeNotes(ctx: NoteContext, skip: (f: string) => boolean): number |
   return checked ? found.length : undefined;
 }
 
+const SHELLS = new Set(["sh", "bash", "dash", "ksh"]);
+const DOCKERFILE = /^(Dockerfile|Containerfile)(\.[^.]+)?$|.\.(Dockerfile|dockerfile)$/;
+const NOT_A_DOCKERFILE = /\.(md|txt|rst|adoc|dockerignore|j2|tmpl|tpl|template|in|bak|orig|swp)$/i;
+const LINT_BATCH = 100;
+const LINT_TIMEOUT_MS = 30_000;
+const SOURCE_RC_KEY = /^\s*(external-sources|source-path)\s*=/;
+
+const isRegularFile = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+
+function firstLine(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    const buf = Buffer.alloc(256);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, n).toString("utf8").replace(/^\uFEFF/, "").split("\n")[0].replace(/\r$/, "");
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function interpreter(path: string): string | undefined {
+  const m = /^#!\s*(\S+)(.*)$/.exec(firstLine(path) ?? "");
+  if (!m) return undefined;
+  const words = [basename(m[1]), ...m[2].trim().split(/\s+/).filter(Boolean)];
+  const name = words[0] === "env" ? words.slice(1).find((w) => !w.startsWith("-") && !w.includes("=")) : words[0];
+  return name ? basename(name) : undefined;
+}
+
+function isShellScript(root: string, file: string): boolean {
+  const named = /\.(sh|bash)$/.test(file);
+  if (!named && extname(basename(file))) return false;
+  const shell = interpreter(join(root, file));
+  return named ? shell === undefined || SHELLS.has(shell) : shell !== undefined && SHELLS.has(shell);
+}
+
+const isDockerfile = (file: string) => DOCKERFILE.test(basename(file)) && !NOT_A_DOCKERFILE.test(file);
+
+function shellcheckRc(root: string, work: string): string {
+  const rc = join(root, ".shellcheckrc");
+  if (!isRegularFile(rc)) return "--norc";
+  const safe = join(work, "shellcheckrc");
+  writeFileSync(safe, readFileSync(rc, "utf8").split("\n").filter((l) => !SOURCE_RC_KEY.test(l)).join("\n"));
+  return `--rcfile=${safe}`;
+}
+
+const lintEnv = (env: NodeJS.ProcessEnv) => ({ PATH: "/usr/bin:/bin", LC_ALL: "en_US.UTF-8", HOME: "/var/empty", ...(env.LOCALE_ARCHIVE ? { LOCALE_ARCHIVE: env.LOCALE_ARCHIVE } : {}) });
+
+type LintRun = { root: string; env: NodeJS.ProcessEnv; timeoutMs: number; rc: string };
+type RawIssue = { file: string; line: number; code: string | number; level: string; message: string };
+
+function lintArgs(tool: Linter, files: string[], rc: string): string[] {
+  return tool === "shellcheck" ? ["-f", "json1", "-S", "warning", rc, "--", ...files] : ["-f", "json", "--no-fail", "--", ...files];
+}
+
+function runLinter(tool: Linter, bin: string, files: string[], lr: LintRun): LintIssue[] | string {
+  const issues: LintIssue[] = [];
+  for (let i = 0; i < files.length; i += LINT_BATCH) {
+    const r = spawnSync(bin, lintArgs(tool, files.slice(i, i + LINT_BATCH), lr.rc), { cwd: lr.root, env: lintEnv(lr.env), encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: lr.timeoutMs, killSignal: "SIGKILL" });
+    if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") return `${tool} took longer than ${lr.timeoutMs / 1000} s and was stopped`;
+    if (r.error) return `${tool} could not run: ${r.error.message}`;
+    const ok = tool === "shellcheck" ? r.status === 0 || r.status === 1 : r.status === 0;
+    const errLines = (r.stderr ?? "").trim().split("\n").filter(Boolean);
+    const why = errLines.length ? `: ${[...new Set([errLines[0], errLines.at(-1)!])].join(" ... ")}` : "";
+    if (!ok) return `${tool} exited with ${r.status ?? r.signal}${why}`;
+    try {
+      const parsed = JSON.parse(r.stdout) as RawIssue[] | { comments: RawIssue[] };
+      const raw = Array.isArray(parsed) ? parsed : parsed.comments;
+      issues.push(...raw.filter((x) => x.level === "error" || x.level === "warning").map((x) => ({ tool, file: x.file, line: x.line, code: tool === "shellcheck" ? `SC${x.code}` : String(x.code), level: x.level, message: x.message.trim() })));
+    } catch (e) {
+      return `could not read ${tool} output: ${(e as Error).message}`;
+    }
+  }
+  return issues;
+}
+
+function instructionEnd(lines: string[], line: number): number {
+  let end = line;
+  while (end < lines.length && /\\\s*$/.test(lines[end - 1])) end++;
+  return end;
+}
+
+function noteLint(found: LintIssue[], ranges: Ranges | undefined, notes: string[]) {
+  const files = new Set(found.map((x) => x.file)).size;
+  const what = counted(found.length, "issue", "issues");
+  notes.push(
+    ranges
+      ? `linters: ${what} in ${counted(files, "file you changed", "files you changed")} (fix those on lines you added)`
+      : `linters: ${what} in ${counted(files, "file", "files")} (information: fix one only if you change that line or the user asks)`,
+  );
+  const max = ranges ? CHANGE_SMELL_NOTES_MAX : FULL_NOTES_MAX;
+  notes.push(...found.slice(0, max).map((x) => `lint: ${x.file}:${x.line} [${x.code}] ${x.message}`));
+  if (found.length > max) notes.push(`and ${counted(found.length - max, "more lint issue", "more lint issues")}; --json lists all`);
+}
+
+function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set<string>, timeoutMs: number): number | undefined {
+  const listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env)
+    .split("\0")
+    .filter((f) => f && !skip(f) && (!ctx.ranges || ctx.ranges.has(f)) && isRegularFile(join(ctx.root, f)));
+  const wanted: [Linter, string, (f: string) => boolean][] = [
+    ["hadolint", "CODE_HYGIENE_HADOLINT", isDockerfile],
+    ["shellcheck", "CODE_HYGIENE_SHELLCHECK", (f) => isShellScript(ctx.root, f)],
+  ];
+  const work = mkdtempSync(join(tmpdir(), "code-hygiene-lint-"));
+  const lines = new Map<string, string[]>();
+  const linesOf = (f: string) => lines.get(f) ?? lines.set(f, readFileSync(join(ctx.root, f), "utf8").split(/\r?\n/)).get(f)!;
+  const end = (x: LintIssue) => (x.tool === "hadolint" ? instructionEnd(linesOf(x.file), x.line) : x.line);
+  const found: LintIssue[] = [];
+  let checked = 0;
+  try {
+    for (const [tool, variable, picks] of wanted) {
+      if (disabled.has(tool)) continue;
+      const files = listed.filter(picks);
+      if (!files.length) continue;
+      const bin = ctx.env[variable];
+      const lr = { root: ctx.root, env: ctx.env, timeoutMs, rc: tool === "shellcheck" ? shellcheckRc(ctx.root, work) : "" };
+      const result = bin && isAbsolute(bin) ? runLinter(tool, bin, files, lr) : `${variable} is not set to an absolute path (the code-hygiene wrapper sets it)`;
+      if (typeof result === "string") {
+        ctx.notes.push(`${tool} not checked: ${result}`);
+        continue;
+      }
+      checked++;
+      found.push(...result.filter((x) => !ctx.ranges || touches(ctx.ranges, x.file, x.line, end(x))));
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code));
+  ctx.details.lint.push(...found);
+  if (found.length) noteLint(found, ctx.ranges, ctx.notes);
+  return checked ? found.length : undefined;
+}
+
 export function runHygiene(opts: Options): Report {
   const env = opts.env ?? process.env;
   const mode = opts.mode ?? "full";
   const globalDir = opts.globalDir ?? GLOBAL_DIR;
   const notes: string[] = [];
-  const details: Details = { copies: [], smells: [], dead: [] };
+  const details: Details = { copies: [], smells: [], dead: [], lint: [] };
   let base: string | undefined;
   try {
     const top = run("git", ["rev-parse", "--show-toplevel"], opts.cwd, env);
@@ -740,12 +877,13 @@ export function runHygiene(opts: Options): Report {
       findings.push(...duplicates(scan, root, mode, ranges, notes, base, details));
     }
     const dead = disabled.has("deadcode") ? undefined : deadcodeNotes({ root, ranges, env, notes, details }, skip);
+    const lint = lintNotes({ root, ranges, env, notes, details }, skip, disabled, opts.lintTimeoutMs ?? LINT_TIMEOUT_MS);
     const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes, opts.allSmells ?? false, details);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
     const copies = mode === "full" && scan ? details.copies.length : undefined;
-    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(copies === undefined ? {} : { copies }), ...(smells === undefined ? {} : { smells }), ...(dead === undefined ? {} : { dead }), details };
+    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(copies === undefined ? {} : { copies }), ...(smells === undefined ? {} : { smells }), ...(dead === undefined ? {} : { dead }), ...(lint === undefined ? {} : { lint }), details };
   } catch (e) {
     if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
@@ -756,7 +894,7 @@ const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, (c) =
 
 function verdict(r: Report): string {
   if (r.errors.length) return "code-hygiene: not checked (see the error above)";
-  const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : "", r.dead ? counted(r.dead, "dead function", "dead functions") : ""].filter(Boolean);
+  const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : "", r.dead ? counted(r.dead, "dead function", "dead functions") : "", r.lint ? counted(r.lint, "lint issue", "lint issues") : ""].filter(Boolean);
   const n = r.findings.length;
   const summary = `${counted(n, "finding", "findings")}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
   return `code-hygiene: ${n ? "FAIL" : "pass"} (${summary})`;
@@ -774,7 +912,7 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
-type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean; dead?: number | null };
+type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean; dead?: number | null; lint?: number | null };
 
 const absolute = (path: string | undefined) => (path && isAbsolute(path) ? path : undefined);
 
@@ -857,7 +995,7 @@ function main(argv: string[]): number {
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
   const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
-  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null, allSmells, dead: r.dead ?? null });
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null, allSmells, dead: r.dead ?? null, lint: r.lint ?? null });
   return exit;
 }
 

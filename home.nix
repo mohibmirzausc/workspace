@@ -9,6 +9,10 @@ let
     "export CODE_HYGIENE_QLTY=${pkgs.callPackage ./programs/qlty { }}/libexec/qlty/qlty";
   deadcodeForCodeHygiene = lib.optionalString pkgs.stdenv.isDarwin
     "export CODE_HYGIENE_DEADCODE=${pkgs.gotools}/bin/deadcode";
+  lintersForCodeHygiene = ''
+    export CODE_HYGIENE_SHELLCHECK=${pkgs.shellcheck}/bin/shellcheck
+    export CODE_HYGIENE_HADOLINT=${pkgs.hadolint}/bin/hadolint
+  '';
 
   # One global instructions file per harness, assembled from
   # programs/agents/instructions/: shared.md first, then <harness>.md. An empty
@@ -159,6 +163,7 @@ in
       fi
       ${qltyForCodeHygiene}
       ${deadcodeForCodeHygiene}
+      ${lintersForCodeHygiene}
       exec ${nodejs}/bin/node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$script" "$@"
     '')
     # direnv already configured in programs.direnv

@@ -76,6 +76,19 @@ nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` 
 - In full mode it is information: do not delete old code you did not touch unless the user asks.
 - `deadcode not checked: …` is not a failure; hygiene was still checked.
 
+## Shell and Dockerfile lint issues are notes
+
+`note: lint: <file>:<line> [<code>] <message>` is a shellcheck (`SC…`) or hadolint (`DL…`, or `SC…` in a `RUN` line)
+issue at warning level or above.
+
+- With `--staged` or `--base`, it is on a line you added: fix it, or say in your report why you leave it.
+- In full mode it is information: do not fix old lines you did not touch unless the user asks.
+- A repo that disagrees with a check sets it in `.shellcheckrc` or `.hadolint.yaml`; that is the repo owner's
+  choice, not a way to make your own notes go away.
+- Do not add `# shellcheck disable=…` or `# hadolint ignore=…` to hide a note on a line you added. Fix it, or say
+  in your report why you leave it.
+- `shellcheck not checked: …` or `hadolint not checked: …` is not a failure; hygiene was still checked.
+
 ## Searching with ast-grep
 
 Use ast-grep instead of `rg` when the shape of the code matters more than the text:
