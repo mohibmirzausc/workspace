@@ -1,15 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
 export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; file: string; line: number; endLine?: number; other?: Place; message: string };
 export type CopyPair = Place & { other: Place };
 export type Smell = { id: string; file: string; start: number; end: number; message: string; other?: Place };
-export type Details = { copies: CopyPair[]; smells: Smell[] };
-export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; details?: Details };
+export type DeadFunc = { file: string; line: number; name: string };
+export type Details = { copies: CopyPair[]; smells: Smell[]; dead: DeadFunc[] };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; dead?: number; details?: Details };
 export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean };
 
 type Ranges = Map<string, [number, number][]>;
@@ -577,12 +578,94 @@ function dedupe(findings: Finding[]): Finding[] {
   });
 }
 
+const GO_NOT_CHECKED = /(^|\/)(vendor|testdata)\/|_test\.go$/;
+
+type DeadcodeJson = { Name: string; Funcs: { Name: string; Position: { File: string; Line: number }; Generated: boolean }[] | null }[] | null;
+
+function runDeadcode(deadcode: string, go: string, dir: string, env: NodeJS.ProcessEnv): DeadFunc[] | string {
+  const passed = Object.fromEntries(["GOPATH", "GOMODCACHE", "GOCACHE"].flatMap((k) => (env[k] ? [[k, env[k]]] : [])));
+  const childEnv = { PATH: `${dirname(go)}:/usr/bin:/bin`, HOME: env.HOME ?? homedir(), GOPROXY: "off", GOENV: "off", GOTOOLCHAIN: "local", GOFLAGS: "", GOTELEMETRY: "off", ...passed };
+  const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, deadcode, "-test", "-json", "./..."], { cwd: dir, env: childEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
+  if (r.error) return `could not run deadcode: ${r.error.message}`;
+  if (r.status === 71 && /sandbox_apply/.test(r.stderr ?? "")) return "this shell is already sandboxed, so deadcode's no-network sandbox cannot start. Not a failure; nothing to do.";
+  const lines = (r.stderr || r.stdout).trim().split("\n");
+  const first = lines[0] ?? "";
+  const last = lines.at(-1) ?? "";
+  if (r.status !== 0) return /no main packages/.test(last) ? "no main package or test to start from" : `deadcode exited ${r.status}: ${first === last ? last : `${first} … ${last}`}`;
+  try {
+    const packages = (JSON.parse(r.stdout) as DeadcodeJson) ?? [];
+    return packages.flatMap((p) =>
+      (p.Funcs ?? [])
+        .filter((f) => !f.Generated && (p.Name === "main" || !/^\p{Lu}/u.test(f.Name.split(".").at(-1) ?? "")))
+        .map((f) => ({ file: isAbsolute(f.Position.File) ? relative(dir, f.Position.File) : f.Position.File, line: f.Position.Line, name: f.Name })),
+    );
+  } catch (e) {
+    return `could not read deadcode output: ${(e as Error).message}`;
+  }
+}
+
+type NoteContext = { root: string; ranges: Ranges | undefined; env: NodeJS.ProcessEnv; notes: string[]; details: Details };
+
+function goScope(ctx: NoteContext, skip: (f: string) => boolean): { goFiles: Set<string>; modules: string[] } {
+  const tracked = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env).split("\0").filter((f) => f && !GO_NOT_CHECKED.test(f) && !skip(f));
+  return { goFiles: new Set(tracked.filter((f) => f.endsWith(".go"))), modules: tracked.filter((f) => basename(f) === "go.mod").map((f) => dirname(f)) };
+}
+
+function deadcodeTools(env: NodeJS.ProcessEnv): { deadcode: string; go: string } | string {
+  if (process.platform !== "darwin" || !existsSync(SANDBOX_EXEC)) return "deadcode runs only inside the macOS no-network sandbox, which this machine does not have";
+  const deadcode = env.CODE_HYGIENE_DEADCODE;
+  if (!deadcode || !isAbsolute(deadcode)) return "CODE_HYGIENE_DEADCODE is not set to an absolute path (the code-hygiene wrapper sets it)";
+  const go = onPath("go", env);
+  return isAbsolute(go) ? { deadcode, go } : "go is not on PATH";
+}
+
+function noteDead(found: DeadFunc[], ranges: Ranges | undefined, notes: string[]) {
+  const files = new Set(found.map((d) => d.file)).size;
+  const what = counted(found.length, "unreachable function", "unreachable functions");
+  notes.push(
+    ranges
+      ? `deadcode: ${what} in ${counted(files, "file you changed", "files you changed")} (delete those your change made dead, or call them if they should run)`
+      : `deadcode: ${what} in ${counted(files, "file", "files")} (information: delete one only if your change made it dead or the user asks)`,
+  );
+  const max = ranges ? CHANGE_SMELL_NOTES_MAX : FULL_NOTES_MAX;
+  notes.push(...found.slice(0, max).map((d) => `dead: ${d.file}:${d.line} ${d.name}`));
+  if (found.length > max) notes.push(`and ${counted(found.length - max, "more dead function", "more dead functions")}; --json lists all`);
+}
+
+function deadcodeNotes(ctx: NoteContext, skip: (f: string) => boolean): number | undefined {
+  const { goFiles, modules } = goScope(ctx, skip);
+  const wanted = (f: string) => goFiles.has(f) && (!ctx.ranges || ctx.ranges.has(f));
+  const owner = (f: string) => modules.filter((m) => m !== "." && f.startsWith(`${m}/`)).sort((a, b) => b.length - a.length)[0] ?? (modules.includes(".") ? "." : undefined);
+  const toCheck = modules.filter((m) => [...goFiles].some((f) => owner(f) === m && wanted(f))).sort();
+  if (!toCheck.length) return undefined;
+  const tools = deadcodeTools(ctx.env);
+  if (typeof tools === "string") {
+    ctx.notes.push(`deadcode not checked: ${tools}`);
+    return undefined;
+  }
+  const found: DeadFunc[] = [];
+  let checked = 0;
+  for (const m of toCheck) {
+    const result = runDeadcode(tools.deadcode, tools.go, join(ctx.root, m), ctx.env);
+    if (typeof result === "string") {
+      ctx.notes.push(`deadcode not checked in ${m === "." ? "the repo root" : m}: ${result}`);
+      continue;
+    }
+    checked++;
+    found.push(...result.map((d) => ({ ...d, file: m === "." ? d.file : `${m}/${d.file}` })).filter((d) => wanted(d.file) && owner(d.file) === m));
+  }
+  found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  ctx.details.dead.push(...found);
+  if (found.length) noteDead(found, ctx.ranges, ctx.notes);
+  return checked ? found.length : undefined;
+}
+
 export function runHygiene(opts: Options): Report {
   const env = opts.env ?? process.env;
   const mode = opts.mode ?? "full";
   const globalDir = opts.globalDir ?? GLOBAL_DIR;
   const notes: string[] = [];
-  const details: Details = { copies: [], smells: [] };
+  const details: Details = { copies: [], smells: [], dead: [] };
   let base: string | undefined;
   try {
     const top = run("git", ["rev-parse", "--show-toplevel"], opts.cwd, env);
@@ -610,12 +693,13 @@ export function runHygiene(opts: Options): Report {
       scan = scanCopies(root, globalDir, env, skipGlobs);
       findings.push(...duplicates(scan, root, mode, ranges, notes, base, details));
     }
+    const dead = disabled.has("deadcode") ? undefined : deadcodeNotes({ root, ranges, env, notes, details }, skip);
     const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes, opts.allSmells ?? false, details);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
     const copies = mode === "full" && scan ? details.copies.length : undefined;
-    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(copies === undefined ? {} : { copies }), ...(smells === undefined ? {} : { smells }), details };
+    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(copies === undefined ? {} : { copies }), ...(smells === undefined ? {} : { smells }), ...(dead === undefined ? {} : { dead }), details };
   } catch (e) {
     if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
@@ -626,7 +710,7 @@ const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, (c) =
 
 function verdict(r: Report): string {
   if (r.errors.length) return "code-hygiene: not checked (see the error above)";
-  const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : ""].filter(Boolean);
+  const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : "", r.dead ? counted(r.dead, "dead function", "dead functions") : ""].filter(Boolean);
   const n = r.findings.length;
   const summary = `${counted(n, "finding", "findings")}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
   return `code-hygiene: ${n ? "FAIL" : "pass"} (${summary})`;
@@ -643,7 +727,7 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
-type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean };
+type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean; dead?: number | null };
 
 const absolute = (path: string | undefined) => (path && isAbsolute(path) ? path : undefined);
 
@@ -726,7 +810,7 @@ function main(argv: string[]): number {
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
   const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
-  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null, allSmells });
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null, allSmells, dead: r.dead ?? null });
   return exit;
 }
 

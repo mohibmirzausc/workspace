@@ -906,6 +906,157 @@ ${body.replace(/^/gm, "    ")}
   });
 });
 
+const DEADCODE = process.env.CODE_HYGIENE_DEADCODE;
+const needsDeadcode = DEADCODE ? {} : { skip: "CODE_HYGIENE_DEADCODE is not set (the wrapper sets it to the Nix gotools deadcode)" };
+const withDeadcode = (env: NodeJS.ProcessEnv = {}) => ({ ...process.env, CODE_HYGIENE_DEADCODE: DEADCODE, ...env });
+const goModule = (extra: Record<string, string> = {}) => ({
+  "go.mod": "module example.com/probe\n\ngo 1.22\n",
+  "cmd/app/main.go": 'package main\n\nimport "example.com/probe/lib"\n\nfunc main() { lib.Used() }\n\nfunc deadMain() {}\n',
+  "lib/lib.go": "package lib\n\ntype T struct{}\n\nfunc Used() { helper() }\n\nfunc helper() {}\n\nfunc deadHelper() {}\n\nfunc Exported() {}\n\nfunc (T) deadMethod() {}\n\nfunc onlyTest() int { return 1 }\n",
+  "lib/lib_test.go": 'package lib\n\nimport "testing"\n\nfunc TestOnly(t *testing.T) { _ = onlyTest() }\n',
+  ...extra,
+});
+const deadNotes = (r: ReturnType<typeof runHygiene>) => r.notes.filter((n) => n.startsWith("dead: "));
+
+describe("Go dead code", () => {
+  it("notes unreachable unexported functions, not exported library functions or ones only tests call", needsDeadcode, () => {
+    const r = runHygiene({ cwd: repo(goModule()), env: withDeadcode() });
+    assert.deepEqual(r.findings, []);
+    assert.deepEqual(deadNotes(r), ["dead: cmd/app/main.go:7 deadMain", "dead: lib/lib.go:9 deadHelper", "dead: lib/lib.go:13 T.deadMethod"]);
+    assert.ok(r.notes.includes("deadcode: 3 unreachable functions in 2 files (information: delete one only if your change made it dead or the user asks)"), r.notes.join("\n"));
+    assert.equal(r.dead, 3);
+    assert.deepEqual(r.details!.dead[0], { file: "cmd/app/main.go", line: 7, name: "deadMain" });
+  });
+
+  it("never fails the check, and reports the count in the verdict, --json and the run log", needsDeadcode, () => {
+    const dir = repo(goModule());
+    const log = scratchLog();
+    const env = { CODE_HYGIENE_DEADCODE: DEADCODE, CODE_HYGIENE_LOG: log };
+    const text = cliWith(env, dir);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout.trim().split("\n").at(-1)!, /^code-hygiene: pass \(0 findings; notes: .*3 dead functions\)$/);
+    assert.equal(logLines(log)[0].dead, 3);
+    const json = JSON.parse(cliWith(env, dir, "--json").stdout);
+    assert.equal(json.dead, 3);
+    assert.equal(json.details.dead.length, 3);
+  });
+
+  it("--base notes dead functions only in Go files the change added lines to, and skips the check when no Go file changed", needsDeadcode, () => {
+    const dir = repo({ ...goModule(), "web/a.ts": "export const a = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "lib/lib.go": `${goModule()["lib/lib.go"]}\nfunc newDead() {}\n` });
+    git(dir, "commit", "-qam", "dead");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main", env: withDeadcode() });
+    assert.deepEqual(deadNotes(r), ["dead: lib/lib.go:9 deadHelper", "dead: lib/lib.go:13 T.deadMethod", "dead: lib/lib.go:17 newDead"]);
+    assert.ok(r.notes.includes("deadcode: 3 unreachable functions in 1 file you changed (delete those your change made dead, or call them if they should run)"), r.notes.join("\n"));
+    git(dir, "switch", "-q", "-c", "web", "main");
+    write(dir, { "web/a.ts": "export const a = 2;\n" });
+    git(dir, "commit", "-qam", "web");
+    const web = runHygiene({ cwd: dir, mode: "base", base: "main", env: withDeadcode() });
+    assert.equal(web.dead, undefined);
+    assert.ok(!web.notes.some((n) => n.startsWith("dead")), web.notes.join("\n"));
+  });
+
+  it("--base lists up to 50 dead functions, full mode the first 10", needsDeadcode, () => {
+    const many = [...Array(12).keys()].map((k) => `func dead${k}() {}\n`).join("\n");
+    const dir = repo({ "go.mod": "module example.com/probe\n\ngo 1.22\n", "main.go": "package main\n\nfunc main() {}\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "main.go": `package main\n\nfunc main() {}\n\n${many}` });
+    git(dir, "commit", "-qam", "many");
+    assert.equal(deadNotes(runHygiene({ cwd: dir, mode: "base", base: "main", env: withDeadcode() })).length, 12);
+    const full = runHygiene({ cwd: dir, env: withDeadcode() });
+    assert.equal(deadNotes(full).length, 10);
+    assert.ok(full.notes.includes("and 2 more dead functions; --json lists all"), full.notes.join("\n"));
+  });
+
+  it("without CODE_HYGIENE_DEADCODE, says it was not checked in a Go repo, and nothing in a repo without Go", () => {
+    const env = { ...process.env };
+    delete env.CODE_HYGIENE_DEADCODE;
+    const go = runHygiene({ cwd: repo(goModule()), env });
+    assert.ok(go.notes.includes("deadcode not checked: CODE_HYGIENE_DEADCODE is not set to an absolute path (the code-hygiene wrapper sets it)"), go.notes.join("\n"));
+    const relative = runHygiene({ cwd: repo(goModule()), env: { ...env, CODE_HYGIENE_DEADCODE: "deadcode" } });
+    assert.ok(relative.notes.some((n) => n.startsWith("deadcode not checked: CODE_HYGIENE_DEADCODE is not set to an absolute path")), relative.notes.join("\n"));
+    const ts = runHygiene({ cwd: repo({ "src/a.ts": "export const a = 1;\n" }), env });
+    assert.ok(!ts.notes.some((n) => n.startsWith("deadcode")), ts.notes.join("\n"));
+  });
+
+  it("a module whose dependencies are missing is a note, and nothing is written into the repo", needsDeadcode, () => {
+    const dir = repo({ "go.mod": "module example.com/probe\n\ngo 1.22\n\nrequire github.com/nonexistent/zzz v1.2.3\n", "main.go": 'package main\n\nimport _ "github.com/nonexistent/zzz"\n\nfunc main() {}\n\nfunc dead() {}\n' });
+    const r = runHygiene({ cwd: dir, env: withDeadcode() });
+    assert.ok(r.notes.some((n) => n.startsWith("deadcode not checked in the repo root: deadcode exited 1: ") && n.includes("missing go.sum entry")), r.notes.join("\n"));
+    assert.equal(r.dead, undefined);
+    assert.equal(git(dir, "status", "--porcelain"), "");
+  });
+
+  it("says a module with no main package or test has nothing to start from", needsDeadcode, () => {
+    const r = runHygiene({ cwd: repo({ "go.mod": "module example.com/probe\n\ngo 1.22\n", "lib.go": "package probe\n\nfunc lonely() {}\n\nfunc Other() { lonely() }\n" }), env: withDeadcode() });
+    assert.ok(r.notes.includes("deadcode not checked in the repo root: no main package or test to start from"), r.notes.join("\n"));
+  });
+
+  it(".code-hygiene.json can switch deadcode off", needsDeadcode, () => {
+    const r = runHygiene({ cwd: repo({ ...goModule(), ".code-hygiene.json": '{ "disable": ["deadcode"] }\n' }), env: withDeadcode() });
+    assert.equal(r.dead, undefined);
+    assert.deepEqual(deadNotes(r), []);
+  });
+
+  it("skips dead helpers in test files", needsDeadcode, () => {
+    const files = goModule({ "lib/lib_test.go": 'package lib\n\nimport "testing"\n\nfunc TestOnly(t *testing.T) { _ = onlyTest() }\n\nfunc deadTestHelper() {}\n' });
+    assert.ok(!deadNotes(runHygiene({ cwd: repo(files), env: withDeadcode() })).some((n) => n.includes("deadTestHelper")));
+  });
+
+  it("says nothing for Go files outside any module", () => {
+    const r = runHygiene({ cwd: repo({ "src/a.ts": "export const a = 1;\n", "testdata/x.go": "package x\n\nfunc f() {}\n", "tools/y.go": "package main\n\nfunc main() {}\n\nfunc g() {}\n" }), env: withDeadcode() });
+    assert.ok(!r.notes.some((n) => n.startsWith("deadcode")), r.notes.join("\n"));
+  });
+
+  it("skips folders the repo tells it to skip", needsDeadcode, () => {
+    const files = goModule({ ".code-hygiene.json": '{ "ignore": ["lib"] }\n' });
+    assert.deepEqual(deadNotes(runHygiene({ cwd: repo(files), env: withDeadcode() })), ["dead: cmd/app/main.go:7 deadMain"]);
+  });
+
+  it("notes exported functions in a main package, which nothing else can import", needsDeadcode, () => {
+    const files = { "go.mod": "module example.com/probe\n\ngo 1.22\n", "main.go": "package main\n\nfunc main() {}\n\nfunc Helper() {}\n" };
+    assert.deepEqual(deadNotes(runHygiene({ cwd: repo(files), env: withDeadcode() })), ["dead: main.go:5 Helper"]);
+  });
+
+  it("notes unexported names that start with a non-ASCII letter", needsDeadcode, () => {
+    const files = { "go.mod": "module example.com/probe\n\ngo 1.22\n", "lib/lib.go": "package lib\n\nfunc Used() {}\n\nfunc \u00e9psilon() {}\n", "main.go": 'package main\n\nimport "example.com/probe/lib"\n\nfunc main() { lib.Used() }\n' };
+    assert.deepEqual(deadNotes(runHygiene({ cwd: repo(files), env: withDeadcode() })), ["dead: lib/lib.go:5 \u00e9psilon"]);
+  });
+
+  it("does not check modules under testdata or vendor", needsDeadcode, () => {
+    const files = goModule({ "testdata/fix/go.mod": "module example.com/fix\n\ngo 1.22\n", "testdata/fix/main.go": "package main\n\nfunc main() {}\n\nfunc fixtureDead() {}\n" });
+    const r = runHygiene({ cwd: repo(files), env: withDeadcode() });
+    assert.ok(!r.notes.some((n) => n.includes("fixtureDead") || n.includes("testdata")), r.notes.join("\n"));
+  });
+
+  it("gives each nested module its own run", needsDeadcode, () => {
+    const mod = (name: string, fn: string) => ({ [`${name}go.mod`]: `module example.com/m${fn}\n\ngo 1.22\n`, [`${name}main.go`]: `package main\n\nfunc main() {}\n\nfunc ${fn}() {}\n` });
+    const files = { ...mod("", "rootDead"), ...mod("sub/", "subDead"), ...mod("x/", "xDead") };
+    assert.deepEqual(deadNotes(runHygiene({ cwd: repo(files), env: withDeadcode() })), ["dead: main.go:5 rootDead", "dead: sub/main.go:5 subDead", "dead: x/main.go:5 xDead"]);
+  });
+
+  it("runs deadcode with no network, a clean environment, offline Go settings and its arguments", async () => {
+    const server = createServer((c) => c.end());
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const out = mkdtempSync(join(tmpdir(), "code-hygiene-probe-"));
+      const fake = join(mkdtempSync(join(tmpdir(), "code-hygiene-fake-deadcode-")), "deadcode");
+      writeFileSync(fake, `#!/bin/sh\n/usr/bin/nc -z -w 2 127.0.0.1 ${port}; echo "nc=$?" > ${out}/probe\necho "args=$*" >> ${out}/probe\nenv >> ${out}/probe\necho null\n`);
+      chmodSync(fake, 0o755);
+      cliWith({ CODE_HYGIENE_DEADCODE: fake, GITHUB_TOKEN: "t0ken", GOFLAGS: "-mod=mod", GOPROXY: "https://proxy.golang.org" }, repo(goModule()));
+      const probe = readFileSync(join(out, "probe"), "utf8");
+      assert.match(probe, /^nc=[1-9]/m);
+      assert.match(probe, /^args=-test -json \.\/\.\.\.$/m);
+      for (const line of ["GOPROXY=off", "GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS="]) assert.ok(probe.split("\n").includes(line), `${line}\n${probe}`);
+      assert.doesNotMatch(probe, /t0ken/);
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe("text report", () => {
   it("ends with one verdict line that says pass, FAIL or not checked, with the note counts", () => {
     const last = (r: Parameters<typeof formatReport>[0]) => formatReport(r).split("\n").at(-1);
