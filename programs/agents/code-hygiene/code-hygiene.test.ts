@@ -352,10 +352,13 @@ describe("run log", () => {
     assert.equal(line.mode, "full");
     assert.equal(line.exit, 1);
     assert.equal(line.findings, 1);
+    assert.equal(line.allSmells, false);
     assert.equal(line.agent, "tester");
     assert.equal(line.session, "S1");
     assert.ok(line.cwd.endsWith(dir.split("/").pop()!));
     assert.ok(!Number.isNaN(Date.parse(line.time)));
+    cliWith({ CODE_HYGIENE_LOG: log }, dir, "--all-smells");
+    assert.equal(logLines(log)[1].allSmells, true);
   });
 
   it("records the base ref of a --base run and null for an unknown agent", () => {
@@ -517,12 +520,28 @@ describe("copy locations in full mode", () => {
     assert.match(r.notes.join("\n"), /^copy: src\/[ab]\.ts:\d+-\d+ = /m);
   });
 
-  it("lists at most 50 copies and says how many more there are", () => {
+  it("full mode lists the 10 largest copies first, says how many more, and gives all of them in details", () => {
     const files: Record<string, string> = {};
-    for (let i = 0; i < 56; i++) files[`src/f${i}.ts`] = helper(`top${i}`);
-    const notes = runHygiene({ cwd: repo(files) }).notes;
-    assert.equal(notes.filter((n) => n.startsWith("copy: ")).length, 50);
-    assert.match(notes.join("\n"), /^and 5 more copies$/m);
+    for (let i = 0; i < 15; i++) files[`src/f${i}.ts`] = helper(`top${i}`);
+    files["src/zbig1.ts"] = `${helper("bigOne")}\n${helper("bigTwo")}`;
+    files["src/zbig2.ts"] = `${helper("bigUno")}\n${helper("bigDos")}`;
+    const r = runHygiene({ cwd: repo(files) });
+    const copies = r.notes.filter((n) => n.startsWith("copy: "));
+    assert.equal(copies.length, 10);
+    assert.match(copies[0]!, /zbig/);
+    assert.equal(r.copies, r.details!.copies.length);
+    assert.match(r.notes.join("\n"), new RegExp(`^and ${r.copies! - 10} more copies; --json lists all$`, "m"));
+    assert.deepEqual(Object.keys(r.details!.copies[0]!).sort(), ["end", "file", "other", "start"]);
+  });
+
+  it("a threshold failure says how many more copies, without a second command to run", () => {
+    const files: Record<string, string> = { ".jscpd.json": '{ "ignore": ["**/.git/**"], "threshold": 1 }\n' };
+    for (let i = 0; i < 12; i++) files[`src/f${i}.ts`] = helper(`top${i}`);
+    const r = runHygiene({ cwd: repo(files) });
+    assert.deepEqual(ids(r), ["duplicate-threshold"]);
+    assert.equal(r.copies, 11);
+    assert.match(r.notes.join("\n"), /^and 1 more copy$/m);
+    assert.doesNotMatch(r.notes.join("\n"), /--json/);
   });
 });
 
@@ -888,6 +907,26 @@ ${body.replace(/^/gm, "    ")}
 });
 
 describe("text report", () => {
+  it("ends with one verdict line that says pass, FAIL or not checked, with the note counts", () => {
+    const last = (r: Parameters<typeof formatReport>[0]) => formatReport(r).split("\n").at(-1);
+    assert.equal(last({ findings: [], errors: [], notes: [] }), "code-hygiene: pass (0 findings)");
+    assert.equal(last({ findings: [], errors: [], notes: ["x"], copies: 27, smells: 445 }), "code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)");
+    const finding = { layer: "global" as const, id: "no-eval", file: "a.ts", line: 1, message: "m" };
+    assert.equal(last({ findings: [finding, finding], errors: [], notes: [], smells: 0 }), "code-hygiene: FAIL (2 findings)");
+    assert.equal(last({ findings: [], errors: [], notes: [], copies: 1, smells: 1 }), "code-hygiene: pass (0 findings; notes: 1 copy, 1 smell)");
+    assert.equal(last({ findings: [], errors: [], notes: [], copies: 0, smells: 2 }), "code-hygiene: pass (0 findings; notes: 2 smells)");
+    assert.equal(last({ findings: [finding], errors: [], notes: [] }), "code-hygiene: FAIL (1 finding)");
+    assert.equal(last({ findings: [], errors: ["boom"], notes: [] }), "code-hygiene: not checked (see the error above)");
+  });
+
+  it("the command line puts the verdict after the advice, and --json has no verdict line", () => {
+    const dir = repo({ "src/a.ts": "eval(code);\n" });
+    const text = cli(dir).stdout.trim().split("\n");
+    assert.match(text.at(-1)!, /^code-hygiene: FAIL \(1 finding\)$/);
+    assert.match(text.at(-2)!, /^Fix the code/);
+    assert.doesNotMatch(cli(dir, "--json").stdout, /code-hygiene: FAIL/);
+  });
+
   it("prints control characters in file names and notes as escapes", () => {
     const text = formatReport({
       findings: [{ layer: "global", id: "no-eval", file: "a\u001b]0;X\u0007.ts", line: 1, message: "m\nerror: fake" }],
@@ -1116,7 +1155,7 @@ describe("qlty smells", () => {
     const quiet = runHygiene({ cwd: dir, env });
     assert.deepEqual(smells(quiet).map((n) => n.match(/\[(.*?)\]/)![1]), ["function-complexity"]);
     assert.equal(quiet.smells, 1);
-    assert.ok(quiet.notes.some((n) => n.includes("2 return-statements/file-complexity smells hidden; --all-smells shows them")), quiet.notes.join("\n"));
+    assert.ok(quiet.notes.some((n) => n.includes("2 return-statements/file-complexity smells hidden (rarely worth acting on; --all-smells shows them)")), quiet.notes.join("\n"));
     const all = runHygiene({ cwd: dir, env, allSmells: true });
     assert.deepEqual(smells(all).map((n) => n.match(/\[(.*?)\]/)![1]).sort(), ["file-complexity", "function-complexity", "return-statements"]);
     assert.ok(!all.notes.some((n) => n.includes("hidden")), all.notes.join("\n"));
@@ -1170,11 +1209,27 @@ describe("qlty smells", () => {
     assert.deepEqual(readdirSync(scratch).filter((n) => n.startsWith("code-hygiene-qlty-")), []);
   });
 
-  it("lists at most 50 smells and says how many more there are", needsQlty, () => {
+  it("lists 10 smells in full mode and 50 in change modes, says how many more, and gives all in details", needsQlty, () => {
     const many = Array.from({ length: 26 }, (_, i) => deep(`route${i}`)).join("\n");
-    const r = runHygiene({ cwd: repo({ "src/a.ts": many }), env: withQlty() });
-    assert.equal(smells(r).length, 50);
-    assert.match(r.notes.join("\n"), /^and \d+ more smells$/m);
+    const full = runHygiene({ cwd: repo({ "src/a.ts": many }), env: withQlty() });
+    assert.equal(smells(full).length, 10);
+    assert.match(full.notes.join("\n"), new RegExp(`^and ${full.smells! - 10} more smells; --json lists all$`, "m"));
+    assert.equal(full.details!.smells.length, full.smells);
+    const dir = repo({ "src/old.ts": "export const old = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/a.ts": many });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const base = runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty() });
+    assert.equal(smells(base).length, 50);
+    assert.equal(base.details!.smells.length, base.smells);
+  });
+
+  it("full mode lists the largest smells first", () => {
+    const result = (ruleId: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text: ruleId }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
+    const sarif = JSON.stringify({ runs: [{ results: [result("boolean-logic", 2, 2), result("function-complexity", 1, 20), result("nested-control-flow", 3, 8)] }] });
+    const r = runHygiene({ cwd: repo({ "src/n.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) }) });
+    assert.deepEqual(smells(r).map((n) => n.match(/\[(.*?)\]/)![1]), ["function-complexity", "nested-control-flow", "boolean-logic"]);
   });
 
   it("a qlty failure is a note, not a setup error", () => {
