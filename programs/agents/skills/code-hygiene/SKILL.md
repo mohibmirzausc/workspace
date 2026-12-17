@@ -66,6 +66,15 @@ nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` 
 - Never run qlty yourself, and do not install it: it is safe only inside code-hygiene's no-network sandbox. Do
   not add `"smells"` to `disable` to make notes go away.
 
+## Dead Go functions are notes
+
+`note: dead: <file>:<line> <name>` is an unexported Go function that no `main` package and no test reaches.
+
+- With `--staged` or `--base`, it is in a Go file you changed. If your change made it dead (you removed or replaced
+  its caller), delete it. If it should run, call it. Mention any you leave.
+- In full mode it is information: do not delete old code you did not touch unless the user asks.
+- `deadcode not checked: …` is not a failure; hygiene was still checked.
+
 ## Searching with ast-grep
 
 Use ast-grep instead of `rg` when the shape of the code matters more than the text:

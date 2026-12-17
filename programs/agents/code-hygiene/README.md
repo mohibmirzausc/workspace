@@ -10,6 +10,7 @@
 - **ast-grep** runs the rules: first the global set (`sgconfig.yml` here), then the repo's `sgconfig.yml` if it has one. The repo's rule tests (`ast-grep test`) must pass, or the run is a setup error.
 - **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum; TS, TSX, JS, JSX, Go, Python, Rust, Java, Kotlin, Elixir, bash and Nix; tests (including Go `*_test.go`, Python `test_*.py`/`*_test.py`, `test/` and `tests/` folders, and Rust `#[cfg(test)]` items), fixtures, generated files, `.worktrees/` and git-ignored files are skipped). Terraform/HCL is left out on purpose: copies between environments are normal there, and moving resources into a shared module changes their addresses, which can destroy and recreate live infrastructure. Files of any length are scanned: jscpd's own default skips files over 1000 lines, so `maxLines` and `maxSize` are raised unless the repo sets them.
 - **qlty smells** (notes only, never a failure) report functions and files that are hard to read: complexity, deep nesting, long `&&`/`||` chains, many parameters or returns, and renamed copies that jscpd misses. See "Structure notes (qlty)" below.
+- **Go dead code** (notes only, never a failure) lists unexported Go functions that nothing calls, found by `deadcode` from gotools. See "Dead code (Go)" below.
 - The rules check TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`), not `.tsx`. They catch the usual ways to write each call, not every one: a value passed through a variable or a namespace import (`cp.exec`) can get past them.
 
 The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` live from `~/src/workspace`, so a rule change here reaches every agent when the main checkout is pulled. jscpd and ast-grep also come from `home.nix`.
@@ -29,7 +30,7 @@ The text report prints control characters in file names and notes as `\xNN`. `--
 
 Each check run adds one JSON line to `~/.local/state/code-hygiene/runs.jsonl` (under `$XDG_STATE_HOME` if it is an absolute path), so we can see which agents use the tool. `--help` and usage errors are not logged. Fields:
 
-- `time`, `source` (`code-hygiene`, or the gate name), `mode` and `base`, `exit`, `findings` (`null` on a setup error), `smells` (`null` when qlty did not run; only the shown smells), `allSmells` (`true` with `--all-smells`, so smell counts with and without it can be told apart), `cwd`.
+- `time`, `source` (`code-hygiene`, or the gate name), `mode` and `base`, `exit`, `findings` (`null` on a setup error), `smells` (`null` when qlty did not run; only the shown smells), `allSmells` (`true` with `--all-smells`, so smell counts with and without it can be told apart), `dead` (Go dead functions noted; `null` when not checked), `cwd`.
 - `harness` (`claude` when `CLAUDECODE` is set, else `pi` when `PI_CODING_AGENT` is set), `agent` (`MEM_AGENT`), `session` (Claude: `MEM_SESSION`, else `CLAUDE_CODE_SESSION_ID`; Pi: `PI_SESSION_ID`, else `MEM_SESSION`), `parent` (`PI_SUBAGENT_PARENT_SESSION`, for a Pi subagent). A Pi subagent inherits its parent's `MEM_AGENT`; `session` and `parent` tell them apart.
 
 - A repo gate that calls jscpd and ast-grep itself adds its line with `code-hygiene record --source <gate name> --exit <code>` (`mode` and `findings` are then `null`).
@@ -65,6 +66,19 @@ code-hygiene runs `qlty smells` from the Nix package `programs/qlty` (qlty CLI, 
 - qlty always reads every file in scope, also in `--staged` and `--base`, because similar code needs the whole tree. It uses all cores for about 1–2 s (5–17 CPU-seconds) on a repo the size of `~/src/memory`.
 - The run log's `smells` field counts them (`null` when not checked). `--json` has the same `smells` count, and the smells in `details.smells`.
 
+## Dead code (Go)
+
+code-hygiene runs `deadcode` (from the Nix package gotools) on each Go module and notes the functions that no `main` package and no test can reach: `dead: <file>:<line> <name>`. Like smells, these are notes and never change the exit code. In a blind sample with two reviewers per item (`sealed/reports/2026-12-17-code-hygiene-complexity-probes.md` in the memory repo), all 8 sampled dead functions in release-train-generation were rated worth removing (16 of 16 ratings).
+
+- The wrapper sets `CODE_HYGIENE_DEADCODE` to the store path. Without it, a repo with Go code gets `deadcode not checked: …`.
+- It runs `deadcode -test -json ./...` once per `go.mod`, in the module's folder, inside `sandbox-exec` with all network denied, and with only `PATH` (the folder of `go` plus `/usr/bin:/bin`), `HOME`, `GOPATH`/`GOMODCACHE`/`GOCACHE` if set, and `GOPROXY=off`, `GOENV=off`, `GOTOOLCHAIN=local`, `GOFLAGS=` (empty), `GOTELEMETRY=off`. So it never downloads a module and never changes `go.mod` or `go.sum`. A module whose dependencies are not in the local module cache gets `deadcode not checked in <module>: …`, and so does a module with no `main` package and no test.
+- `-test` makes tests count as callers, so a function that only a test calls is not noted.
+- Only unexported functions and methods are noted, plus every function in a `main` package: another module can import an exported function of a library package, so deadcode cannot see all its callers.
+- Not checked: `_test.go` files, `vendor/` and `testdata/` folders, generated functions, and folders in the repo's `ignore` list.
+- Full mode notes every dead function (the first 10, then `and N more …; --json lists all`). `--staged` and `--base` note only dead functions in Go files your change added lines to (up to 50), and skip the check when no Go file changed. A function that dies because you removed its last caller in another file is noted only in full mode.
+- The verdict line, `--json` (`dead`, and `details.dead` with `file`, `line`, `name`) and the run log (`dead`) carry the count.
+- On release-train-generation (`origin/onboarding`, 3 Go modules) a full run with deadcode took 7 s and noted 33 functions.
+
 ## Switching off a global rule in one repo
 
 Add `.code-hygiene.json` to the repo root:
@@ -73,7 +87,7 @@ Add `.code-hygiene.json` to the repo root:
 { "disable": ["no-eval"] }
 ```
 
-`"duplicates"` in the list switches off jscpd, and `"smells"` switches off qlty. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
+`"duplicates"` in the list switches off jscpd, `"smells"` switches off qlty, and `"deadcode"` switches off the Go dead-code check. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
 
 ## Skipping folders that are not maintained code
 

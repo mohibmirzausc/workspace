@@ -7,6 +7,8 @@ let
 
   qltyForCodeHygiene = lib.optionalString pkgs.stdenv.isDarwin
     "export CODE_HYGIENE_QLTY=${pkgs.callPackage ./programs/qlty { }}/libexec/qlty/qlty";
+  deadcodeForCodeHygiene = lib.optionalString pkgs.stdenv.isDarwin
+    "export CODE_HYGIENE_DEADCODE=${pkgs.gotools}/bin/deadcode";
 
   # One global instructions file per harness, assembled from
   # programs/agents/instructions/: shared.md first, then <harness>.md. An empty
@@ -156,6 +158,7 @@ in
         exit 2
       fi
       ${qltyForCodeHygiene}
+      ${deadcodeForCodeHygiene}
       exec ${nodejs}/bin/node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON "$script" "$@"
     '')
     # direnv already configured in programs.direnv
