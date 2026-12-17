@@ -11,6 +11,7 @@
 - **jscpd** finds copied code, with the repo's `.jscpd.json` if it has one, else `jscpd.json` here (50-token minimum; TS, TSX, JS, JSX, Go, Python, Rust, Java, Kotlin, Elixir, bash and Nix; tests (including Go `*_test.go`, Python `test_*.py`/`*_test.py`, `test/` and `tests/` folders, and Rust `#[cfg(test)]` items), fixtures, generated files, `.worktrees/` and git-ignored files are skipped). Terraform/HCL is left out on purpose: copies between environments are normal there, and moving resources into a shared module changes their addresses, which can destroy and recreate live infrastructure. Files of any length are scanned: jscpd's own default skips files over 1000 lines, so `maxLines` and `maxSize` are raised unless the repo sets them.
 - **qlty smells** (notes only, never a failure) report functions and files that are hard to read: complexity, deep nesting, long `&&`/`||` chains, many parameters or returns, and renamed copies that jscpd misses. See "Structure notes (qlty)" below.
 - **Go dead code** (notes only, never a failure) lists unexported Go functions that nothing calls, found by `deadcode` from gotools. See "Dead code (Go)" below.
+- **shellcheck and hadolint** (notes only, never a failure) check shell scripts and Dockerfiles in every repo that has them. See "Shell scripts and Dockerfiles" below.
 - The rules check TypeScript and JavaScript (`.ts`, `.mts`, `.cts`, `.js`, `.mjs`, `.cjs`), not `.tsx`. They catch the usual ways to write each call, not every one: a value passed through a variable or a namespace import (`cp.exec`) can get past them.
 
 The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` live from `~/src/workspace`, so a rule change here reaches every agent when the main checkout is pulled. jscpd and ast-grep also come from `home.nix`.
@@ -80,6 +81,19 @@ code-hygiene runs `deadcode` (from the Nix package gotools) on each Go module an
 - The verdict line, `--json` (`dead`, and `details.dead` with `file`, `line`, `name`) and the run log (`dead`) carry the count.
 - On release-train-generation (`origin/onboarding`, 3 Go modules) a full run with deadcode took 7 s and noted 33 functions.
 
+## Shell scripts and Dockerfiles
+
+code-hygiene runs shellcheck on shell scripts and hadolint on Dockerfiles, in every repo that has them, and notes each issue at warning level or above: `lint: <file>:<line> [<code>] <message>`. Info and style issues are not noted. Like smells, these are notes and never change the exit code.
+
+- The wrapper sets `CODE_HYGIENE_SHELLCHECK` and `CODE_HYGIENE_HADOLINT` to the Nix store paths. Without one, a repo with files for that tool gets `shellcheck not checked: …` or `hadolint not checked: …`.
+- Shell scripts: `.sh` and `.bash` files (unless their shebang names another shell, such as zsh or fish), and files with no extension whose shebang is `sh`, `bash`, `dash` or `ksh` (directly or through `env`). Dockerfiles: `Dockerfile`, `Containerfile`, `Dockerfile.<name>` and `<name>.Dockerfile`, but not names ending in `.md`, `.txt`, `.dockerignore`, `.j2`, `.tmpl` and similar. Git-ignored files and folders in the repo's `ignore` list are skipped.
+- Global defaults: shellcheck `-S warning`; hadolint's own defaults, with info and style issues dropped. hadolint also runs shellcheck on the shell in `RUN` lines.
+- A repo changes them with the tools' own files: `.shellcheckrc` (for example `disable=SC2034`) and `.hadolint.yaml` (for example `ignored: [DL3008]`). Both tools run in the repo root with only `PATH=/usr/bin:/bin` and `LC_ALL=en_US.UTF-8`, so a personal `~/.shellcheckrc` or `~/.config/hadolint.yaml` does not change the result.
+- Full mode notes every issue (the first 10, then `and N more …; --json lists all`) as information. `--staged` and `--base` check only the files your change added lines to, and note only issues on added lines (up to 50), with "fix those on lines you added".
+- The verdict line, `--json` (`lint`, and `details.lint` with `tool`, `file`, `line`, `code`, `level`, `message`) and the run log (`lint`) carry the count.
+- Not covered: shell inside Concourse pipeline YAML and GitHub workflow files.
+- Measured on 2026-12-17, full mode: imogen-toolchain-ops 34 issues in 9 files, compilers-ops 32 in 8, workspace 3 in 2. Most hadolint issues were `DL4006` (set `pipefail` before a pipe in `RUN`) and the version-pinning rules `DL3008` and `DL3018`.
+
 ## Switching off a global rule in one repo
 
 Add `.code-hygiene.json` to the repo root:
@@ -88,7 +102,7 @@ Add `.code-hygiene.json` to the repo root:
 { "disable": ["no-eval"] }
 ```
 
-`"duplicates"` in the list switches off jscpd, `"smells"` switches off qlty, and `"deadcode"` switches off the Go dead-code check. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
+`"duplicates"` in the list switches off jscpd, `"smells"` switches off qlty, `"deadcode"` switches off the Go dead-code check, and `"shellcheck"` and `"hadolint"` switch off those linters. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
 
 ## Skipping folders that are not maintained code
 

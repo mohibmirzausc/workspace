@@ -1572,3 +1572,90 @@ describe("new comments in change modes (the no-comments rule, whatever made the 
     assert.match(formatReport(runHygiene({ cwd: dir, mode: "base", base: "main" })), /names|commit message/);
   });
 });
+
+const SHELLCHECK = process.env.CODE_HYGIENE_SHELLCHECK;
+const HADOLINT = process.env.CODE_HYGIENE_HADOLINT;
+const needsLinters = SHELLCHECK && HADOLINT ? {} : { skip: "CODE_HYGIENE_SHELLCHECK or CODE_HYGIENE_HADOLINT is not set (the wrapper sets them to the Nix tools)" };
+const withLinters = (env: NodeJS.ProcessEnv = {}) => ({ ...process.env, CODE_HYGIENE_SHELLCHECK: SHELLCHECK, CODE_HYGIENE_HADOLINT: HADOLINT, ...env });
+const lintNotes = (r: ReturnType<typeof runHygiene>) => r.notes.filter((n) => n.startsWith("lint: "));
+const unusedVar = "#!/bin/sh\necho start\nunused=1\necho $HOME\n";
+const pipeDockerfile = "FROM alpine:3.20\nRUN wget -qO- https://example.com | sh\nRUN echo one\nRUN echo two\n";
+
+describe("shell and Dockerfile linters", () => {
+  it("notes shellcheck and hadolint warnings in full mode, hides info and style, and never fails", needsLinters, () => {
+    const r = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile }), env: withLinters() });
+    assert.deepEqual(r.findings, []);
+    assert.deepEqual(lintNotes(r), [
+      "lint: Dockerfile:2 [DL4006] Set the SHELL option -o pipefail before RUN with a pipe in it. If you are using /bin/sh in an alpine image or if your shell is symlinked to busybox then consider explicitly setting your SHELL to /bin/ash, or disable this check",
+      "lint: scripts/a.sh:3 [SC2034] unused appears unused. Verify use (or export if used externally).",
+    ]);
+    assert.ok(r.notes.includes("linters: 2 issues in 2 files (information: fix one only if you change that line or the user asks)"), r.notes.join("\n"));
+    assert.equal(r.lint, 2);
+    assert.deepEqual(r.details!.lint[1], { tool: "shellcheck", file: "scripts/a.sh", line: 3, code: "SC2034", level: "warning", message: "unused appears unused. Verify use (or export if used externally)." });
+  });
+
+  it("--base notes only warnings on lines the change added", needsLinters, () => {
+    const dir = repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "scripts/a.sh": `${unusedVar}other=2\n`, "Dockerfile": `${pipeDockerfile}RUN wget -qO- https://example.org | sh\n` });
+    git(dir, "commit", "-q", "-am", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main", env: withLinters() });
+    assert.deepEqual(lintNotes(r).map((n) => n.split(" [")[0]), ["lint: Dockerfile:5", "lint: scripts/a.sh:5"]);
+    assert.ok(r.notes.includes("linters: 2 issues in 2 files you changed (fix those on lines you added)"), r.notes.join("\n"));
+  });
+
+  it("checks extensionless scripts with a sh or bash shebang, and skips zsh, fish and other scripts", needsLinters, () => {
+    const r = runHygiene({ cwd: repo({ "bin/run": unusedVar.replace("/bin/sh", "/usr/bin/env bash"), "bin/z.sh": "#!/bin/zsh\nx=1\n", "bin/f": "#!/usr/bin/env fish\nset x 1\n", "bin/p": "#!/usr/bin/env python3\nx = 1\n" }), env: withLinters() });
+    assert.deepEqual(lintNotes(r).map((n) => n.split(" [")[0]), ["lint: bin/run:3"]);
+  });
+
+  it("skips symlinks, so nothing outside the repo is read", needsLinters, () => {
+    const dir = repo({ "scripts/a.sh": unusedVar });
+    symlinkSync("/etc/hosts", join(dir, "link.sh"));
+    symlinkSync(join(dir, "scripts/a.sh"), join(dir, "Dockerfile"));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "links");
+    assert.deepEqual(lintNotes(runHygiene({ cwd: dir, env: withLinters() })).map((n) => n.split(" [")[0]), ["lint: scripts/a.sh:3"]);
+  });
+
+  it("finds Dockerfiles by their usual names", needsLinters, () => {
+    const files = Object.fromEntries(["Dockerfile", "images/Dockerfile.dev", "images/app.Dockerfile", "Containerfile", "docs/Dockerfile.md"].map((f) => [f, pipeDockerfile]));
+    const r = runHygiene({ cwd: repo(files), env: withLinters() });
+    assert.deepEqual(lintNotes(r).map((n) => n.split(" [")[0]), ["lint: Containerfile:2", "lint: Dockerfile:2", "lint: images/app.Dockerfile:2", "lint: images/Dockerfile.dev:2"]);
+  });
+
+  it("a repo's .shellcheckrc and .hadolint.yaml change what is noted", needsLinters, () => {
+    const r = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile, ".shellcheckrc": "disable=SC2034\n", ".hadolint.yaml": "ignored:\n  - DL4006\n" }), env: withLinters() });
+    assert.deepEqual(lintNotes(r), []);
+    assert.equal(r.lint, 0);
+  });
+
+  it(".code-hygiene.json can switch each linter off, and its ignore list skips folders", needsLinters, () => {
+    const off = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile, ".code-hygiene.json": '{ "disable": ["shellcheck"] }\n' }), env: withLinters() });
+    assert.deepEqual(lintNotes(off).map((n) => n.split(" [")[0]), ["lint: Dockerfile:2"]);
+    const both = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile, ".code-hygiene.json": '{ "disable": ["shellcheck", "hadolint"] }\n' }), env: withLinters() });
+    assert.equal(both.lint, undefined);
+    const skipped = runHygiene({ cwd: repo({ "vendor/a.sh": unusedVar, "scripts/b.sh": unusedVar, ".code-hygiene.json": '{ "ignore": ["vendor"] }\n' }), env: withLinters() });
+    assert.deepEqual(lintNotes(skipped).map((n) => n.split(" [")[0]), ["lint: scripts/b.sh:3"]);
+  });
+
+  it("says a linter was not checked when its tool is missing or fails, only if the repo has its files", needsLinters, () => {
+    const r = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar }), env: withLinters({ CODE_HYGIENE_SHELLCHECK: "", CODE_HYGIENE_HADOLINT: "" }) });
+    assert.ok(r.notes.includes("shellcheck not checked: CODE_HYGIENE_SHELLCHECK is not set to an absolute path (the code-hygiene wrapper sets it)"), r.notes.join("\n"));
+    assert.ok(!r.notes.some((n) => n.startsWith("hadolint")), r.notes.join("\n"));
+    assert.equal(r.lint, undefined);
+    const broken = runHygiene({ cwd: repo({ "Dockerfile": pipeDockerfile }), env: withLinters({ CODE_HYGIENE_HADOLINT: "/usr/bin/false" }) });
+    assert.ok(broken.notes.some((n) => n.startsWith("hadolint not checked: ")), broken.notes.join("\n"));
+  });
+
+  it("reports the count in the verdict, --json and the run log", needsLinters, () => {
+    const dir = repo({ "scripts/a.sh": unusedVar });
+    const log = scratchLog();
+    const env = { CODE_HYGIENE_SHELLCHECK: SHELLCHECK, CODE_HYGIENE_HADOLINT: HADOLINT, CODE_HYGIENE_LOG: log };
+    const text = cliWith(env, dir);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout.trim().split("\n").at(-1)!, /^code-hygiene: pass \(0 findings; notes: .*1 lint issue\)$/);
+    assert.equal(logLines(log)[0].lint, 1);
+    assert.equal(JSON.parse(cliWith(env, dir, "--json").stdout).details.lint.length, 1);
+  });
+});
