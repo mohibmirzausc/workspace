@@ -25,8 +25,6 @@ def ow_workspaces():
 
 
 def snap(*windows, rooms=None, terminals=()):
-    """windows: (window id, selected workspace id, [(workspace id, name, room id)]).
-    terminals: (terminal id, workspace id)."""
     rooms = rooms if rooms is not None else {"default": "Default"}
     workspaces, placements, records = [], [], []
     for wid, sel, tabs in windows:
