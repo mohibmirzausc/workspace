@@ -989,6 +989,48 @@ describe("qlty smells", () => {
     assert.match(r.notes.join("\n"), /^qlty smells: 2 in 1 file \(function-complexity 1, nested-control-flow 1\)$/m);
   });
 
+  it("fires at qlty's documented limits and not one below, in Go, Python and Rust", needsQlty, () => {
+    type Lang = { ext: string; head: string; fn: (name: string, params: string[], body: string[]) => string; when: (cond: string, inner: string[]) => string[]; start: string; inc: string; end: string; ret: (v: string) => string };
+    const block = (open: string, inner: string[], pad: string, close?: string) => [open, ...inner.map((l) => pad + l), ...(close ? [close] : [])];
+    const langs: Record<string, Lang> = {
+      go: { ext: "go", head: "package probe\n\n", fn: (n, ps, b) => `func ${n}(${ps.map((p) => `${p} int`).join(", ")}) int {\n${b.map((l) => `\t${l}\n`).join("")}}\n`, when: (c, i) => block(`if ${c} {`, i, "\t", "}"), start: "r := 0", inc: "r += 1", end: "return r", ret: (v) => `return ${v}` },
+      py: { ext: "py", head: "", fn: (n, ps, b) => `def ${n}(${ps.join(", ")}):\n${b.map((l) => `    ${l}\n`).join("")}`, when: (c, i) => block(`if ${c}:`, i, "    "), start: "r = 0", inc: "r += 1", end: "return r", ret: (v) => `return ${v}` },
+      rs: { ext: "rs", head: "", fn: (n, ps, b) => `pub fn ${n}(${ps.map((p) => `${p}: i64`).join(", ")}) -> i64 {\n${b.map((l) => `    ${l}\n`).join("")}}\n`, when: (c, i) => block(`if ${c} {`, i, "    ", "}"), start: "let mut r = 0;", inc: "r += 1;", end: "r", ret: (v) => `return ${v};` },
+    };
+    const range = (n: number) => [...Array(n).keys()];
+    const checks: Record<string, [number, (l: Lang, v: number) => string[], string[]?]> = {
+      "function-complexity": [18, (l, v) => [l.start, ...range(v).flatMap((k) => l.when(`a > ${k}`, [l.inc])), l.end]],
+      "nested-control-flow": [5, (l, v) => [l.start, ...range(v).reverse().reduce((inner, k) => l.when(`a > ${k}`, inner), [l.inc]), l.end]],
+      "boolean-logic": [4, (l, v) => [l.start, ...l.when(range(v + 1).map((k) => `a > ${k}`).join(l.ext === "py" ? " and " : " && "), [l.inc]), l.end]],
+      "return-statements": [6, (l, v) => [...range(v - 1).flatMap((k) => l.when(`a == ${k}`, [l.ret(String(k))])), l.ret("a")]],
+      "function-parameters": [6, (l) => [l.start, ...range(6).flatMap((k) => l.when(`a > ${k}`, [l.inc])), l.end]],
+    };
+    const files: Record<string, string> = {};
+    for (const [name, l] of Object.entries(langs)) {
+      for (const [check, [limit, body]] of Object.entries(checks)) {
+        for (const v of [limit - 1, limit]) {
+          const params = check === "function-parameters" ? ["a", ...range(v - 1).map((k) => `p${k}`)] : ["a"];
+          files[`src/${name}/${check.replaceAll("-", "_")}_${v}.${l.ext}`] = l.head + l.fn(`probe_${v}`, params, body(l, v));
+        }
+      }
+    }
+    const r = runHygiene({ cwd: repo(files), env: withQlty(), allSmells: true });
+    const fired = new Set(r.details!.smells.map((x) => `${x.file} ${x.id}`));
+    const wrong = Object.keys(files).filter((file) => {
+      const [, check, v] = /\/([a-z_]+)_(\d+)\./.exec(file)!;
+      const id = check!.replaceAll("_", "-");
+      return fired.has(`${file} ${id}`) !== (Number(v) === checks[id]![0]);
+    });
+    assert.deepEqual(wrong, [], [...fired].join("\n"));
+  });
+
+  it("counts each TypeScript compound assignment as complexity, as qlty 0.681 does", needsQlty, () => {
+    const lines = (line: string) => [...Array(20).keys()].map((k) => `  ${line.replace("K", String(k))}\n`).join("");
+    const files = { "src/aug.ts": `export function aug(a: number): number {\n  let r = a;\n${lines("r += K;")}  return r;\n}\n`, "src/plain.ts": `export function plain(a: number): number {\n  let r = a;\n${lines("r = r + K;")}  return r;\n}\n` };
+    const ids = runHygiene({ cwd: repo(files), env: withQlty() }).details!.smells.filter((x) => x.id === "function-complexity").map((x) => x.file);
+    assert.deepEqual(ids, ["src/aug.ts"]);
+  });
+
   it("smells never fail the check", needsQlty, () => {
     const dir = repo({ "src/a.ts": deep("route") });
     const out = spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI], { cwd: dir, env: withQlty({ CODE_HYGIENE_LOG: "off" }), encoding: "utf8" });
