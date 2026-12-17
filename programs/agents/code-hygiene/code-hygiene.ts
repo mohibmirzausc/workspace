@@ -177,7 +177,9 @@ function readRepoConfig(root: string): RepoConfig {
 const span = (p: Place) => p.end - p.start;
 const largestFirst = <T extends Place>(items: T[]) => [...items].sort((a, b) => span(b) - span(a));
 
-function copyNotes(clones: Clone[], rel: (name: string) => string, details: Details): string[] {
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+function copyNotes(clones: Clone[], rel: (name: string) => string, details: Details, more = "; --json lists all"): string[] {
   const place = (s: Clone["firstFile"]): Place => ({ file: rel(s.name), start: s.start, end: s.end });
   const pairs = clones.map((c) => ({ ...place(c.firstFile), other: place(c.secondFile) }));
   details.copies.push(...pairs);
@@ -185,7 +187,7 @@ function copyNotes(clones: Clone[], rel: (name: string) => string, details: Deta
   const notes = largestFirst(pairs)
     .slice(0, FULL_NOTES_MAX)
     .map((c) => `copy: ${at(c)} = ${at(c.other)}`);
-  if (pairs.length > FULL_NOTES_MAX) notes.push(`and ${pairs.length - FULL_NOTES_MAX} more copies; --json lists all`);
+  if (pairs.length > FULL_NOTES_MAX) notes.push(`and ${counted(pairs.length - FULL_NOTES_MAX, "more copy", "more copies")}${more}`);
   return notes;
 }
 
@@ -386,7 +388,7 @@ function duplicates(scan: CopyScan, root: string, mode: Mode, ranges: Ranges | u
     if (threshold !== undefined && percentage > threshold) {
       const all = scan.report.duplicates;
       const testOnly = all.length - clones;
-      notes.push(...copyNotes(all, rel, details));
+      notes.push(...copyNotes(all, rel, details, ""));
       return [{ layer: "duplicates", id: "duplicate-threshold", file: ".", line: 0, message: `${all.length} copies${testOnly ? ` (${testOnly} between Rust test modules)` : ""}, ${percentage}% duplicated lines, over the threshold of ${threshold}% in ${label}. Run code-hygiene --base ${base} to see the copies your change added.` }];
     }
     if (clones > 0) {
@@ -524,7 +526,7 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   const kept = relevant
     .filter((x) => allSmells || !OPTIONAL_SMELLS.has(x.id))
     .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
-  const noteHidden = () => hidden && notes.push(`qlty smells: ${hidden} return-statements/file-complexity smells hidden; --all-smells shows them`);
+  const noteHidden = () => hidden && notes.push(`qlty smells: ${counted(hidden, "return-statements/file-complexity smell", "return-statements/file-complexity smells")} hidden (rarely worth acting on; --all-smells shows them)`);
   if (!kept.length) {
     noteHidden();
     return 0;
@@ -542,7 +544,7 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   const max = ranges ? CHANGE_SMELL_NOTES_MAX : FULL_NOTES_MAX;
   const shown = ranges ? kept : largestFirst(kept);
   notes.push(...shown.slice(0, max).map((x) => `smell: ${x.file}:${x.start}-${x.end} [${x.id}] ${x.message}${where(x)}`));
-  if (kept.length > max) notes.push(`and ${kept.length - max} more smells; --json lists all`);
+  if (kept.length > max) notes.push(`and ${counted(kept.length - max, "more smell", "more smells")}; --json lists all`);
   return kept.length;
 }
 
@@ -622,9 +624,9 @@ const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, (c) =
 
 function verdict(r: Report): string {
   if (r.errors.length) return "code-hygiene: not checked (see the error above)";
-  const counts = [r.copies === undefined ? "" : `${r.copies} copies`, r.smells === undefined ? "" : `${r.smells} smells`].filter(Boolean);
+  const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : ""].filter(Boolean);
   const n = r.findings.length;
-  const summary = `${n} ${n === 1 ? "finding" : "findings"}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
+  const summary = `${counted(n, "finding", "findings")}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
   return `code-hygiene: ${n ? "FAIL" : "pass"} (${summary})`;
 }
 
@@ -639,7 +641,7 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
-type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null };
+type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean };
 
 const absolute = (path: string | undefined) => (path && isAbsolute(path) ? path : undefined);
 
@@ -722,7 +724,7 @@ function main(argv: string[]): number {
   const text = json ? JSON.stringify(r, null, 2) : formatReport(r);
   if (text) console.log(text);
   const exit = r.errors.length ? 2 : r.findings.length ? 1 : 0;
-  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null });
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: exit === 2 ? null : r.findings.length, smells: r.smells ?? null, allSmells });
   return exit;
 }
 

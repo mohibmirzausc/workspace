@@ -352,10 +352,13 @@ describe("run log", () => {
     assert.equal(line.mode, "full");
     assert.equal(line.exit, 1);
     assert.equal(line.findings, 1);
+    assert.equal(line.allSmells, false);
     assert.equal(line.agent, "tester");
     assert.equal(line.session, "S1");
     assert.ok(line.cwd.endsWith(dir.split("/").pop()!));
     assert.ok(!Number.isNaN(Date.parse(line.time)));
+    cliWith({ CODE_HYGIENE_LOG: log }, dir, "--all-smells");
+    assert.equal(logLines(log)[1].allSmells, true);
   });
 
   it("records the base ref of a --base run and null for an unknown agent", () => {
@@ -529,6 +532,16 @@ describe("copy locations in full mode", () => {
     assert.equal(r.copies, r.details!.copies.length);
     assert.match(r.notes.join("\n"), new RegExp(`^and ${r.copies! - 10} more copies; --json lists all$`, "m"));
     assert.deepEqual(Object.keys(r.details!.copies[0]!).sort(), ["end", "file", "other", "start"]);
+  });
+
+  it("a threshold failure says how many more copies, without a second command to run", () => {
+    const files: Record<string, string> = { ".jscpd.json": '{ "ignore": ["**/.git/**"], "threshold": 1 }\n' };
+    for (let i = 0; i < 12; i++) files[`src/f${i}.ts`] = helper(`top${i}`);
+    const r = runHygiene({ cwd: repo(files) });
+    assert.deepEqual(ids(r), ["duplicate-threshold"]);
+    assert.equal(r.copies, 11);
+    assert.match(r.notes.join("\n"), /^and 1 more copy$/m);
+    assert.doesNotMatch(r.notes.join("\n"), /--json/);
   });
 });
 
@@ -899,7 +912,9 @@ describe("text report", () => {
     assert.equal(last({ findings: [], errors: [], notes: [] }), "code-hygiene: pass (0 findings)");
     assert.equal(last({ findings: [], errors: [], notes: ["x"], copies: 27, smells: 445 }), "code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)");
     const finding = { layer: "global" as const, id: "no-eval", file: "a.ts", line: 1, message: "m" };
-    assert.equal(last({ findings: [finding, finding], errors: [], notes: [], smells: 0 }), "code-hygiene: FAIL (2 findings; notes: 0 smells)");
+    assert.equal(last({ findings: [finding, finding], errors: [], notes: [], smells: 0 }), "code-hygiene: FAIL (2 findings)");
+    assert.equal(last({ findings: [], errors: [], notes: [], copies: 1, smells: 1 }), "code-hygiene: pass (0 findings; notes: 1 copy, 1 smell)");
+    assert.equal(last({ findings: [], errors: [], notes: [], copies: 0, smells: 2 }), "code-hygiene: pass (0 findings; notes: 2 smells)");
     assert.equal(last({ findings: [finding], errors: [], notes: [] }), "code-hygiene: FAIL (1 finding)");
     assert.equal(last({ findings: [], errors: ["boom"], notes: [] }), "code-hygiene: not checked (see the error above)");
   });
@@ -907,7 +922,7 @@ describe("text report", () => {
   it("the command line puts the verdict after the advice, and --json has no verdict line", () => {
     const dir = repo({ "src/a.ts": "eval(code);\n" });
     const text = cli(dir).stdout.trim().split("\n");
-    assert.match(text.at(-1)!, /^code-hygiene: FAIL \(1 finding; notes: 0 copies(, 0 smells)?\)$/);
+    assert.match(text.at(-1)!, /^code-hygiene: FAIL \(1 finding\)$/);
     assert.match(text.at(-2)!, /^Fix the code/);
     assert.doesNotMatch(cli(dir, "--json").stdout, /code-hygiene: FAIL/);
   });
@@ -1140,7 +1155,7 @@ describe("qlty smells", () => {
     const quiet = runHygiene({ cwd: dir, env });
     assert.deepEqual(smells(quiet).map((n) => n.match(/\[(.*?)\]/)![1]), ["function-complexity"]);
     assert.equal(quiet.smells, 1);
-    assert.ok(quiet.notes.some((n) => n.includes("2 return-statements/file-complexity smells hidden; --all-smells shows them")), quiet.notes.join("\n"));
+    assert.ok(quiet.notes.some((n) => n.includes("2 return-statements/file-complexity smells hidden (rarely worth acting on; --all-smells shows them)")), quiet.notes.join("\n"));
     const all = runHygiene({ cwd: dir, env, allSmells: true });
     assert.deepEqual(smells(all).map((n) => n.match(/\[(.*?)\]/)![1]).sort(), ["file-complexity", "function-complexity", "return-statements"]);
     assert.ok(!all.notes.some((n) => n.includes("hidden")), all.notes.join("\n"));
