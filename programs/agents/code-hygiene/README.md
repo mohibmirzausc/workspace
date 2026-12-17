@@ -18,12 +18,12 @@ The command is on PATH (`home.nix`) and runs this folder's `code-hygiene.ts` liv
 
 | Command | Checks | Duplicated code |
 |---|---|---|
-| `code-hygiene` | the whole repo | fails only above the repo's `.jscpd.json` `threshold`; otherwise prints a note. Either way it lists each copy (`copy: a.go:10-20 = b.go:30-40`, at most 50, then a count) |
+| `code-hygiene` | the whole repo | fails only above the repo's `.jscpd.json` `threshold`; otherwise prints a note. Either way it lists each copy (`copy: a.go:10-20 = b.go:30-40`, the 10 largest, then a count; `--json` has all) |
 | `code-hygiene --staged` | only lines added in the staged change; refuses (exit 2) when a staged file also has unstaged edits, because the tools read the files on disk | fails when an added line is part of a copy |
 | `code-hygiene --base [<ref>]` | lines added since the merge base with `<ref>` (default: `base` in the repo's `.code-hygiene.json`, else `origin/main`): committed, staged, unstaged, and every line of untracked files that are not git-ignored | same as `--staged` |
 
 The two change modes never fail on old code, so they work in repos that have old copies or old rule hits.
-The text report prints control characters in file names and notes as `\xNN`. `--json` prints the report as JSON; a copy finding has `endLine` and `other` (the other place). Exit codes: 0 clean, 1 findings, 2 setup error (tool missing, bad or refused config, a failing repo rule test, not a git repo, or a crash). On exit 1 the text report ends with one line that tells the agent how to react.
+The text report prints control characters in file names and notes as `\xNN`. `--json` prints the report as JSON; a copy finding has `endLine` and `other` (the other place). Exit codes: 0 clean, 1 findings, 2 setup error (tool missing, bad or refused config, a failing repo rule test, not a git repo, or a crash). On exit 1 the text report has one line that tells the agent how to react. The text report always ends with one verdict line, so `| tail -1` is enough: `code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)`, `code-hygiene: FAIL (2 findings)` or `code-hygiene: not checked (see the error above)`. `--json` has no verdict line; it has `copies` (full mode) and `smells` counts and `details`, with every copy (`file`, `start`, `end`, `other`) and every shown smell (`id`, `file`, `start`, `end`, `message`, `other`), with no limit.
 
 ## Run log
 
@@ -61,9 +61,9 @@ code-hygiene runs `qlty smells` from the Nix package `programs/qlty` (qlty CLI, 
 - Files: exactly the files the copy check scanned (jscpd's own list, so its `path`, `pattern`, `ignore` and dot-folder rules apply as they do for copies), that git also lists (no git-ignored files, nothing outside the repo), in a language qlty parses. With the global `jscpd.json` that is TS, TSX, JS, JSX, Go, Python, Rust, Java and Kotlin; Elixir, bash and Nix are copy-checked but qlty does not read them. A repo's `.jscpd.json` `formatsExts` can add Ruby, PHP, Swift, Scala, C#, C or C++, which qlty also reads. Smells inside Rust `#[cfg(test)]` items are not noted. When no file is in scope, full mode says `qlty smells: no files in scope`. Files over 1 MB are skipped; over 256 MB in total, smells are not checked.
 - Checks and limits (qlty defaults, fire at the limit or more): function complexity (cognitive) 18, file complexity 50, nesting 5, boolean operators 4, parameters 6, returns 6, similar code 15 lines. Exact copies are left to jscpd. A `[similar-code]` note ends with ` = <file>:<start>-<end>`, the other copy.
 - `[return-statements]` and `[file-complexity]` are hidden unless `--all-smells` is given; the report says how many it hid. In a hand-checked sample (`sealed/reports/2026-12-16-code-hygiene-usefulness-sample.md` in the memory repo) none of them was worth acting on: in Go, many returns are the normal `if err != nil { return err }` form, and file complexity names no place to change. They were 42 % of all smells in release-train-generation. `--all-smells` is for splitting or restructuring a big file.
-- Full mode prints a count by check and up to 50 `smell:` lines. `--staged` and `--base` print only smells whose lines touch added lines, and `[file-complexity]` only for a file that is new in the change (one added line in a big old file is not the change's fault).
+- Full mode prints a count by check and the 10 largest `smell:` lines (most lines first), then a count; `--json` `details.smells` has all of them. A big repo's full mode is about 25 lines, not 100. `--staged` and `--base` print only smells whose lines touch added lines, and `[file-complexity]` only for a file that is new in the change (one added line in a big old file is not the change's fault).
 - qlty always reads every file in scope, also in `--staged` and `--base`, because similar code needs the whole tree. It uses all cores for about 1–2 s (5–17 CPU-seconds) on a repo the size of `~/src/memory`.
-- The run log's `smells` field counts them (`null` when not checked). `--json` has the same `smells` count; the smell lines are in `notes`.
+- The run log's `smells` field counts them (`null` when not checked). `--json` has the same `smells` count, and the smells in `details.smells`.
 
 ## Switching off a global rule in one repo
 

@@ -27,6 +27,10 @@ change adds, against two layers of rules:
 It also reports any added lines that copy existing code, with both places. `--base` includes untracked files.
 `--staged` refuses files that also have unstaged edits: stage them, or use `--base`.
 
+The last line is always the verdict, for example `code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)`.
+To check, run it once and read the exit code or that line; do not run it again just to filter the output. Full
+mode prints only the 10 largest copies and smells; `code-hygiene --json` has all of them in `details`.
+
 - Exit 0: no findings. Notes (`note:` lines) may still be printed; they are not failures.
 - Exit 1: findings. Fix them. Findings are only on lines your change adds; old code is not yours.
 - Exit 2: setup error, not a finding. Read the message. If a tool or the script is missing, do not install it
