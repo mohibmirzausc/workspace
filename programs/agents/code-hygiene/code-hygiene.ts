@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
@@ -14,7 +14,7 @@ export type LintIssue = { tool: Linter; file: string; line: number; code: string
 type Linter = "shellcheck" | "hadolint";
 export type Details = { copies: CopyPair[]; smells: Smell[]; dead: DeadFunc[]; lint: LintIssue[] };
 export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; dead?: number; lint?: number; details?: Details };
-export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean };
+export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean; lintTimeoutMs?: number };
 
 type Ranges = Map<string, [number, number][]>;
 type Clone = { firstFile: { name: string; start: number; end: number }; secondFile: { name: string; start: number; end: number } };
@@ -710,18 +710,27 @@ const SHELLS = new Set(["sh", "bash", "dash", "ksh"]);
 const DOCKERFILE = /^(Dockerfile|Containerfile)(\.[^.]+)?$|.\.(Dockerfile|dockerfile)$/;
 const NOT_A_DOCKERFILE = /\.(md|txt|rst|adoc|dockerignore|j2|tmpl|tpl|template|in|bak|orig|swp)$/i;
 const LINT_BATCH = 100;
-const LINT_ENV = { PATH: "/usr/bin:/bin", LC_ALL: "en_US.UTF-8" };
+const LINT_TIMEOUT_MS = 30_000;
+const SOURCE_RC_KEY = /^\s*(external-sources|source-path)\s*=/;
 
 const isRegularFile = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
 
-function interpreter(path: string): string | undefined {
-  let head: string;
+function firstLine(path: string): string | undefined {
+  let fd: number | undefined;
   try {
-    head = readFileSync(path).subarray(0, 256).toString("utf8").split("\n")[0];
+    fd = openSync(path, "r");
+    const buf = Buffer.alloc(256);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, n).toString("utf8").replace(/^\uFEFF/, "").split("\n")[0].replace(/\r$/, "");
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
-  const m = /^#!\s*(\S+)(.*)$/.exec(head);
+}
+
+function interpreter(path: string): string | undefined {
+  const m = /^#!\s*(\S+)(.*)$/.exec(firstLine(path) ?? "");
   if (!m) return undefined;
   const words = [basename(m[1]), ...m[2].trim().split(/\s+/).filter(Boolean)];
   const name = words[0] === "env" ? words.slice(1).find((w) => !w.startsWith("-") && !w.includes("=")) : words[0];
@@ -729,23 +738,36 @@ function interpreter(path: string): string | undefined {
 }
 
 function isShellScript(root: string, file: string): boolean {
+  const named = /\.(sh|bash)$/.test(file);
+  if (!named && extname(basename(file))) return false;
   const shell = interpreter(join(root, file));
-  if (/\.(sh|bash)$/.test(file)) return shell === undefined || SHELLS.has(shell);
-  return !extname(basename(file)) && shell !== undefined && SHELLS.has(shell);
+  return named ? shell === undefined || SHELLS.has(shell) : shell !== undefined && SHELLS.has(shell);
 }
 
 const isDockerfile = (file: string) => DOCKERFILE.test(basename(file)) && !NOT_A_DOCKERFILE.test(file);
 
-function lintArgs(tool: Linter, files: string[]): string[] {
-  return tool === "shellcheck" ? ["-f", "json1", "-S", "warning", "--", ...files] : ["-f", "json", "--no-fail", ...files];
+function shellcheckRc(root: string, work: string): string {
+  const rc = join(root, ".shellcheckrc");
+  if (!isRegularFile(rc)) return "--norc";
+  const safe = join(work, "shellcheckrc");
+  writeFileSync(safe, readFileSync(rc, "utf8").split("\n").filter((l) => !SOURCE_RC_KEY.test(l)).join("\n"));
+  return `--rcfile=${safe}`;
 }
 
+const lintEnv = (env: NodeJS.ProcessEnv) => ({ PATH: "/usr/bin:/bin", LC_ALL: "en_US.UTF-8", HOME: "/var/empty", ...(env.LOCALE_ARCHIVE ? { LOCALE_ARCHIVE: env.LOCALE_ARCHIVE } : {}) });
+
+type LintRun = { root: string; env: NodeJS.ProcessEnv; timeoutMs: number; rc: string };
 type RawIssue = { file: string; line: number; code: string | number; level: string; message: string };
 
-function runLinter(tool: Linter, bin: string, root: string, files: string[]): LintIssue[] | string {
+function lintArgs(tool: Linter, files: string[], rc: string): string[] {
+  return tool === "shellcheck" ? ["-f", "json1", "-S", "warning", rc, "--", ...files] : ["-f", "json", "--no-fail", "--", ...files];
+}
+
+function runLinter(tool: Linter, bin: string, files: string[], lr: LintRun): LintIssue[] | string {
   const issues: LintIssue[] = [];
   for (let i = 0; i < files.length; i += LINT_BATCH) {
-    const r = spawnSync(bin, lintArgs(tool, files.slice(i, i + LINT_BATCH)), { cwd: root, env: LINT_ENV, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(bin, lintArgs(tool, files.slice(i, i + LINT_BATCH), lr.rc), { cwd: lr.root, env: lintEnv(lr.env), encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: lr.timeoutMs, killSignal: "SIGKILL" });
+    if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") return `${tool} took longer than ${lr.timeoutMs / 1000} s and was stopped`;
     if (r.error) return `${tool} could not run: ${r.error.message}`;
     const ok = tool === "shellcheck" ? r.status === 0 || r.status === 1 : r.status === 0;
     const errLines = (r.stderr ?? "").trim().split("\n").filter(Boolean);
@@ -762,6 +784,12 @@ function runLinter(tool: Linter, bin: string, root: string, files: string[]): Li
   return issues;
 }
 
+function instructionEnd(lines: string[], line: number): number {
+  let end = line;
+  while (end < lines.length && /\\\s*$/.test(lines[end - 1])) end++;
+  return end;
+}
+
 function noteLint(found: LintIssue[], ranges: Ranges | undefined, notes: string[]) {
   const files = new Set(found.map((x) => x.file)).size;
   const what = counted(found.length, "issue", "issues");
@@ -775,26 +803,37 @@ function noteLint(found: LintIssue[], ranges: Ranges | undefined, notes: string[
   if (found.length > max) notes.push(`and ${counted(found.length - max, "more lint issue", "more lint issues")}; --json lists all`);
 }
 
-function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set<string>): number | undefined {
+function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set<string>, timeoutMs: number): number | undefined {
   const listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env)
     .split("\0")
     .filter((f) => f && !skip(f) && (!ctx.ranges || ctx.ranges.has(f)) && isRegularFile(join(ctx.root, f)));
-  const wanted: [Linter, string, string[]][] = [
-    ["hadolint", "CODE_HYGIENE_HADOLINT", listed.filter(isDockerfile)],
-    ["shellcheck", "CODE_HYGIENE_SHELLCHECK", listed.filter((f) => isShellScript(ctx.root, f))],
+  const wanted: [Linter, string, (f: string) => boolean][] = [
+    ["hadolint", "CODE_HYGIENE_HADOLINT", isDockerfile],
+    ["shellcheck", "CODE_HYGIENE_SHELLCHECK", (f) => isShellScript(ctx.root, f)],
   ];
+  const work = mkdtempSync(join(tmpdir(), "code-hygiene-lint-"));
+  const lines = new Map<string, string[]>();
+  const linesOf = (f: string) => lines.get(f) ?? lines.set(f, readFileSync(join(ctx.root, f), "utf8").split(/\r?\n/)).get(f)!;
+  const end = (x: LintIssue) => (x.tool === "hadolint" ? instructionEnd(linesOf(x.file), x.line) : x.line);
   const found: LintIssue[] = [];
   let checked = 0;
-  for (const [tool, variable, files] of wanted) {
-    if (disabled.has(tool) || !files.length) continue;
-    const bin = ctx.env[variable];
-    const result = bin && isAbsolute(bin) ? runLinter(tool, bin, ctx.root, files) : `${variable} is not set to an absolute path (the code-hygiene wrapper sets it)`;
-    if (typeof result === "string") {
-      ctx.notes.push(`${tool} not checked: ${result}`);
-      continue;
+  try {
+    for (const [tool, variable, picks] of wanted) {
+      if (disabled.has(tool)) continue;
+      const files = listed.filter(picks);
+      if (!files.length) continue;
+      const bin = ctx.env[variable];
+      const lr = { root: ctx.root, env: ctx.env, timeoutMs, rc: tool === "shellcheck" ? shellcheckRc(ctx.root, work) : "" };
+      const result = bin && isAbsolute(bin) ? runLinter(tool, bin, files, lr) : `${variable} is not set to an absolute path (the code-hygiene wrapper sets it)`;
+      if (typeof result === "string") {
+        ctx.notes.push(`${tool} not checked: ${result}`);
+        continue;
+      }
+      checked++;
+      found.push(...result.filter((x) => !ctx.ranges || touches(ctx.ranges, x.file, x.line, end(x))));
     }
-    checked++;
-    found.push(...result.filter((x) => !ctx.ranges || touches(ctx.ranges, x.file, x.line, x.line)));
+  } finally {
+    rmSync(work, { recursive: true, force: true });
   }
   found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.code.localeCompare(b.code));
   ctx.details.lint.push(...found);
@@ -838,7 +877,7 @@ export function runHygiene(opts: Options): Report {
       findings.push(...duplicates(scan, root, mode, ranges, notes, base, details));
     }
     const dead = disabled.has("deadcode") ? undefined : deadcodeNotes({ root, ranges, env, notes, details }, skip);
-    const lint = lintNotes({ root, ranges, env, notes, details }, skip, disabled);
+    const lint = lintNotes({ root, ranges, env, notes, details }, skip, disabled, opts.lintTimeoutMs ?? LINT_TIMEOUT_MS);
     const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes, opts.allSmells ?? false, details);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;

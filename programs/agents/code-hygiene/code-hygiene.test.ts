@@ -1618,6 +1618,49 @@ describe("shell and Dockerfile linters", () => {
     assert.deepEqual(lintNotes(runHygiene({ cwd: dir, env: withLinters() })).map((n) => n.split(" [")[0]), ["lint: scripts/a.sh:3"]);
   });
 
+  it("ignores .shellcheckrc files above the repo, and uses only the repo root's", needsLinters, () => {
+    const parent = mkdtempSync(join(tmpdir(), "code-hygiene-parent-"));
+    writeFileSync(join(parent, ".shellcheckrc"), "disable=SC2034\n");
+    const dir = join(parent, "repo");
+    mkdirSync(dir);
+    git(dir, "init", "-q", "-b", "main");
+    write(dir, { "scripts/a.sh": unusedVar });
+    assert.deepEqual(lintNotes(runHygiene({ cwd: dir, env: withLinters() })).map((n) => n.split(" [")[0]), ["lint: scripts/a.sh:3"]);
+  });
+
+  it("stops a linter that runs too long, and says so", needsLinters, () => {
+    const slow = join(mkdtempSync(join(tmpdir(), "code-hygiene-slow-")), "slow");
+    writeFileSync(slow, "#!/bin/sh\nsleep 30\n");
+    chmodSync(slow, 0o755);
+    const r = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar }), env: withLinters({ CODE_HYGIENE_SHELLCHECK: slow }), lintTimeoutMs: 500 });
+    assert.ok(r.notes.includes("shellcheck not checked: shellcheck took longer than 0.5 s and was stopped"), r.notes.join("\n"));
+  });
+
+  it("a repo's .shellcheckrc cannot make shellcheck follow sources outside the repo", needsLinters, () => {
+    const files = { ".shellcheckrc": "external-sources=true\nsource-path=/\ndisable=SC2034\n", "scripts/a.sh": "#!/bin/sh\n# shellcheck source=/dev/zero\n. ./x\nunused=1\necho $HOME\n" };
+    const r = runHygiene({ cwd: repo(files), env: withLinters(), lintTimeoutMs: 10_000 });
+    assert.ok(!r.notes.some((n) => n.startsWith("shellcheck not checked")), r.notes.join("\n"));
+    assert.ok(!lintNotes(r).some((n) => n.includes("SC2034")), r.notes.join("\n"));
+  });
+
+  it("--base notes a hadolint issue added on a continuation line of a RUN", needsLinters, () => {
+    const dir = repo({ "Dockerfile": "FROM alpine:3.20\nRUN set -e \\\n  && echo one\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "Dockerfile": "FROM alpine:3.20\nRUN set -e \\\n  && echo one \\\n  && wget -qO- https://example.com | sh\n" });
+    git(dir, "commit", "-q", "-am", "topic");
+    assert.deepEqual(lintNotes(runHygiene({ cwd: dir, mode: "base", base: "main", env: withLinters() })).map((n) => n.split(" [")[0]), ["lint: Dockerfile:2"]);
+  });
+
+  it("checks a Dockerfile whose name starts with a dash, and the others with it", needsLinters, () => {
+    const r = runHygiene({ cwd: repo({ "Dockerfile": pipeDockerfile, "-x.Dockerfile": pipeDockerfile }), env: withLinters() });
+    assert.deepEqual(lintNotes(r).map((n) => n.split(" [")[0]), ["lint: -x.Dockerfile:2", "lint: Dockerfile:2"]);
+  });
+
+  it("reads shebangs with Windows line ends or a byte-order mark", needsLinters, () => {
+    const r = runHygiene({ cwd: repo({ "bin/crlf": "#!/bin/bash\r\necho start\r\n", "bin/bom": "\uFEFF#!/bin/sh\nunused=1\n" }), env: withLinters() });
+    assert.deepEqual([...new Set(lintNotes(r).map((n) => n.split(":")[1].trim()))].sort(), ["bin/bom", "bin/crlf"]);
+  });
+
   it("finds Dockerfiles by their usual names", needsLinters, () => {
     const files = Object.fromEntries(["Dockerfile", "images/Dockerfile.dev", "images/app.Dockerfile", "Containerfile", "docs/Dockerfile.md"].map((f) => [f, pipeDockerfile]));
     const r = runHygiene({ cwd: repo(files), env: withLinters() });

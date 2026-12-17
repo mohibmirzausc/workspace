@@ -85,6 +85,8 @@ issue at warning level or above.
 - In full mode it is information: do not fix old lines you did not touch unless the user asks.
 - A repo that disagrees with a check sets it in `.shellcheckrc` or `.hadolint.yaml`; that is the repo owner's
   choice, not a way to make your own notes go away.
+- Do not add `# shellcheck disable=…` or `# hadolint ignore=…` to hide a note on a line you added. Fix it, or say
+  in your report why you leave it.
 - `shellcheck not checked: …` or `hadolint not checked: …` is not a failure; hygiene was still checked.
 
 ## Searching with ast-grep

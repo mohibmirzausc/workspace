@@ -88,8 +88,11 @@ code-hygiene runs shellcheck on shell scripts and hadolint on Dockerfiles, in ev
 - The wrapper sets `CODE_HYGIENE_SHELLCHECK` and `CODE_HYGIENE_HADOLINT` to the Nix store paths. Without one, a repo with files for that tool gets `shellcheck not checked: …` or `hadolint not checked: …`.
 - Shell scripts: `.sh` and `.bash` files (unless their shebang names another shell, such as zsh or fish), and files with no extension whose shebang is `sh`, `bash`, `dash` or `ksh` (directly or through `env`). Dockerfiles: `Dockerfile`, `Containerfile`, `Dockerfile.<name>` and `<name>.Dockerfile`, but not names ending in `.md`, `.txt`, `.dockerignore`, `.j2`, `.tmpl` and similar. Git-ignored files and folders in the repo's `ignore` list are skipped.
 - Global defaults: shellcheck `-S warning`; hadolint's own defaults, with info and style issues dropped. hadolint also runs shellcheck on the shell in `RUN` lines.
-- A repo changes them with the tools' own files: `.shellcheckrc` (for example `disable=SC2034`) and `.hadolint.yaml` (for example `ignored: [DL3008]`). Both tools run in the repo root with only `PATH=/usr/bin:/bin` and `LC_ALL=en_US.UTF-8`, so a personal `~/.shellcheckrc` or `~/.config/hadolint.yaml` does not change the result.
-- Full mode notes every issue (the first 10, then `and N more …; --json lists all`) as information. `--staged` and `--base` check only the files your change added lines to, and note only issues on added lines (up to 50), with "fix those on lines you added".
+- A repo changes them with the tools' own files in its root: `.shellcheckrc` (for example `disable=SC2034`) and `.hadolint.yaml` (for example `ignored: [DL3008]`).
+  - shellcheck gets the repo root's `.shellcheckrc` through `--rcfile` (a copy without `external-sources` and `source-path`, so it never follows a `source` line out of the repo), or `--norc` when there is none. `.shellcheckrc` files in subfolders and in folders above the repo, such as `~/.shellcheckrc`, are not used.
+  - Both tools run in the repo root with only `PATH=/usr/bin:/bin`, `LC_ALL=en_US.UTF-8`, `HOME=/var/empty` and, if set, `LOCALE_ARCHIVE`, so a personal config does not change the result.
+  - Each run is stopped after 30 s (`<tool> not checked: <tool> took longer than 30 s and was stopped`). Only the first 256 bytes of a file are read to find its shebang.
+- Full mode notes every issue (the first 10, then `and N more …; --json lists all`) as information. `--staged` and `--base` check only the files your change added lines to, and note only issues on added lines (up to 50), with "fix those on lines you added". hadolint names the first line of an instruction, so an issue counts as added when any line of that instruction (a `RUN` with `\` continuation lines) was added.
 - The verdict line, `--json` (`lint`, and `details.lint` with `tool`, `file`, `line`, `code`, `level`, `message`) and the run log (`lint`) carry the count.
 - Not covered: shell inside Concourse pipeline YAML and GitHub workflow files.
 - Measured on 2026-12-17, full mode: imogen-toolchain-ops 34 issues in 9 files, compilers-ops 32 in 8, workspace 3 in 2. Most hadolint issues were `DL4006` (set `pipefail` before a pipe in `RUN`) and the version-pinning rules `DL3008` and `DL3018`.
@@ -102,7 +105,7 @@ Add `.code-hygiene.json` to the repo root:
 { "disable": ["no-eval"] }
 ```
 
-`"duplicates"` in the list switches off jscpd, `"smells"` switches off qlty, `"deadcode"` switches off the Go dead-code check, and `"shellcheck"` and `"hadolint"` switch off those linters. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments.
+`"duplicates"` in the list switches off jscpd, `"smells"` switches off qlty, `"deadcode"` switches off the Go dead-code check, and `"shellcheck"` and `"hadolint"` switch off those linters. Any other key is a setup error, so a typo cannot silently switch off nothing. There are no in-code suppression comments, because the no-comments guard blocks new comments. The exceptions are the tools' own directives, which the guard lets through: `# shellcheck disable=…` and `# hadolint ignore=…`.
 
 ## Skipping folders that are not maintained code
 
