@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
-import { addedLines, formatReport, runHygiene, rustTestRegions } from "./code-hygiene.ts";
+import { addedLines, formatReport, type Report, runHygiene, rustTestRegions } from "./code-hygiene.ts";
 
 const CLI = join(import.meta.dirname, "code-hygiene.ts");
 const scratchLog = () => join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "runs.jsonl");
@@ -1474,5 +1474,101 @@ describe("qlty smells", () => {
   it("--json has the smells count", needsQlty, () => {
     const out = cliWith({ CODE_HYGIENE_QLTY: QLTY }, repo({ "src/a.ts": deep("route") }), "--json");
     assert.equal(JSON.parse(out.stdout).smells, 1);
+  });
+});
+
+describe("new comments in change modes (the no-comments rule, whatever made the edit)", () => {
+  const topic = (files: Record<string, string>, changed: Record<string, string>) => {
+    const dir = repo(files);
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, changed);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    return dir;
+  };
+  const comments = (r: Report) => r.findings.filter((f) => f.id === "no-new-comments").map((f) => `${f.file}:${f.line} ${f.message}`);
+
+  it("--base reports each added comment line with its line number, not old or moved ones", () => {
+    const dir = topic({ "a.ts": "// old note\nexport const a = 1;\n", "b.py": "x = 1\n" }, { "a.ts": "export const a = 2;\n// old note\nconst b = 3; // why b\n", "b.py": "x = 1\n# why x\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.ts:3 new comment: // why b", "b.py:2 new comment: # why x"]);
+  });
+
+  it("an added copy of an unchanged comment gets its own line number", () => {
+    const dir = topic({ "a.ts": "// same\nexport const a = 1;\n" }, { "a.ts": "// same\nexport const a = 1;\n// same\nexport const b = 2;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.ts:3 new comment: // same"]);
+  });
+
+  it("--base counts uncommitted and untracked files too", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    write(dir, { "a.ts": "// added\nexport const a = 1;\n", "new.sh": "#!/bin/sh\n# says hi\necho hi\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.ts:1 new comment: // added", "new.sh:2 new comment: # says hi"]);
+  });
+
+  it("--staged compares the index with HEAD", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    write(dir, { "a.ts": "/* staged */\nexport const a = 1;\n" });
+    git(dir, "add", "a.ts");
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "staged" })), ["a.ts:1 new comment: /* staged */"]);
+  });
+
+  it("tool directives are not comments, and full mode does not look", () => {
+    const dir = topic({ "a.py": "x = 1\n" }, { "a.py": "import y  # type: ignore\nx = 1\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), []);
+    const full = repo({ "a.ts": "// some note\nexport const a = 1;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: full })), []);
+  });
+
+  it("a repo can switch it off with no-new-comments, and ignored folders are skipped", () => {
+    const off = topic({ "a.ts": "export const a = 1;\n", ".code-hygiene.json": '{ "disable": ["no-new-comments"] }\n' }, { "a.ts": "// ok here\nexport const a = 1;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: off, mode: "base", base: "main" })), []);
+    const skip = topic({ "a.ts": "export const a = 1;\n", ".code-hygiene.json": '{ "ignore": ["vendor"] }\n' }, { "vendor/x.ts": "// vendored\nexport const x = 1;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: skip, mode: "base", base: "main" })), []);
+  });
+
+  it("a renamed and edited file is compared with its old name", () => {
+    const dir = repo({ "old.ts": "// note one\nexport const a = 1;\n// note two\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    git(dir, "mv", "old.ts", "new.ts");
+    write(dir, { "new.ts": "// note one\nexport const a = 2;\n// note two\n" });
+    git(dir, "add", "-A");
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "staged" })), []);
+    git(dir, "commit", "-q", "-m", "rename");
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), []);
+  });
+
+  it("symlinks and folders in the change are not read as files", () => {
+    const dir = repo({ "real.ts": "// old note\nexport const r = 1;\n", "sub/x.ts": "export const x = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    symlinkSync("real.ts", join(dir, "link.ts"));
+    symlinkSync("sub", join(dir, "subdir"));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "links");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.deepEqual(r.errors, []);
+    assert.deepEqual(comments(r), []);
+  });
+
+  it("every added comment line is reported, even several that are not on an added line", () => {
+    const dir = topic({ "a.ts": "const a = 1;\nconst b = 2;\n" }, { "a.ts": "/*\nconst a = 1;\nconst b = 2;\n*/\n" });
+    assert.equal(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })).length, 4);
+  });
+
+  it("a comment's line is found by the comment itself, not by text inside a string", () => {
+    const dir = topic({ "a.py": "x = 1\n" }, { "a.py": "x = 1\ns = 'see # why'\n# why\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.py:3 new comment: # why"]);
+  });
+
+  it("the report gives comment advice once, not the copy advice", () => {
+    const dir = topic({ "a.ts": "export const a = 1;\n" }, { "a.ts": "// one\n// two\nexport const a = 1;\n" });
+    const text = formatReport(runHygiene({ cwd: dir, mode: "base", base: "main" }));
+    assert.equal(text.match(/docstrings count/g)?.length, 1, text);
+    assert.ok(!text.includes("reuse the existing helper"), text);
+    assert.match(text, /a\.ts:1: \[global\/no-new-comments\] new comment: \/\/ one$/m);
+  });
+
+  it("the finding says what to do instead", () => {
+    const dir = topic({ "a.ts": "export const a = 1;\n" }, { "a.ts": "// why\nexport const a = 1;\n" });
+    const f = runHygiene({ cwd: dir, mode: "base", base: "main" }).findings.find((x) => x.id === "no-new-comments");
+    assert.match(formatReport(runHygiene({ cwd: dir, mode: "base", base: "main" })), /names|commit message/);
   });
 });

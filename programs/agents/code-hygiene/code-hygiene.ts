@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
+import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
@@ -551,13 +552,15 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   return kept.length;
 }
 
-function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Ranges {
+type Changes = { ranges: Ranges; from: string; diff: string[] };
+
+function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Changes {
   if (mode === "staged") {
     const staged = git(["diff", "--cached", "--name-only", "-z"], root, env).split("\0").filter(Boolean);
     const unstaged = new Set(git(["diff", "--name-only", "-z"], root, env).split("\0").filter(Boolean));
     const both = staged.filter((f) => unstaged.has(f));
     if (both.length) throw new SetupError(`unstaged changes in ${both.slice(0, 5).join(", ")}${both.length > 5 ? " and more" : ""}. --staged reads the files on disk, so stage them (git add) or check with --base instead.`);
-    return addedLines(git([...GIT_DIFF, "--cached"], root, env));
+    return { ranges: addedLines(git([...GIT_DIFF, "--cached"], root, env)), from: "HEAD", diff: ["--cached"] };
   }
   const mb = run("git", ["merge-base", "--end-of-options", ref, "HEAD"], root, env);
   if (mb.status !== 0) throw new SetupError(`git merge-base ${ref} HEAD failed: ${mb.stderr.trim() || "no common commit"}`);
@@ -565,13 +568,54 @@ function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.Proces
   if (mergeBase === git(["rev-parse", "HEAD"], root, env).trim()) notes.push(`base ${ref} is at HEAD: only uncommitted lines were checked`);
   const ranges = addedLines(git([...GIT_DIFF, mergeBase], root, env));
   for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"], root, env).split("\0").filter(Boolean)) ranges.set(f, [WHOLE_FILE]);
-  return ranges;
+  return { ranges, from: mergeBase, diff: [mergeBase] };
+}
+
+const COMMENT_ADVICE =
+  "New comments: remove them. Say it with names, small functions or tests, and put the why in the commit message or PR description. Do not delete or reword existing comments to pass; Python docstrings count as comments.";
+
+function textAt(ref: string, file: string, root: string, env: NodeJS.ProcessEnv): string {
+  return run("git", ["show", `${ref}:${file}`], root, env).stdout;
+}
+
+function renamedFrom(root: string, diff: string[], env: NodeJS.ProcessEnv): Map<string, string> {
+  const parts = git(["-c", "core.quotePath=false", "diff", "-M", "--name-status", "-z", ...diff], root, env).split("\0");
+  const renames = new Map<string, string>();
+  for (let i = 0; i < parts.length - 2; i++) {
+    if (!/^[RC]\d*$/.test(parts[i] ?? "")) continue;
+    renames.set(parts[i + 2]!, parts[i + 1]!);
+    i += 2;
+  }
+  return renames;
+}
+
+function commentLine(lines: string[], comment: string, free: (i: number) => boolean): number {
+  const exact = lines.findIndex((l, i) => free(i) && (l.trim() === comment || l.trimEnd().endsWith(comment)));
+  return exact >= 0 ? exact : lines.findIndex((l, i) => free(i) && l.includes(comment));
+}
+
+function newCommentFindings(root: string, changes: Changes, env: NodeJS.ProcessEnv): Finding[] {
+  const findings: Finding[] = [];
+  const renames = renamedFrom(root, changes.diff, env);
+  for (const [file, added] of changes.ranges) {
+    const st = lstatSync(join(root, file), { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size > MAX_BYTES) continue;
+    const after = readFileSync(join(root, file), "utf8");
+    const lines = after.split("\n");
+    const used = new Set<number>();
+    for (const comment of addedComments(textAt(changes.from, renames.get(file) ?? file, root, env), after, file)) {
+      const at = commentLine(lines, comment, (i) => !used.has(i) && touches(changes.ranges, file, i + 1, i + 1));
+      if (at >= 0) used.add(at);
+      findings.push({ layer: "global", id: "no-new-comments", file, line: at >= 0 ? at + 1 : (added[0]?.[0] ?? 1), message: `new comment: ${comment}` });
+    }
+  }
+  return findings;
 }
 
 function dedupe(findings: Finding[]): Finding[] {
   const seen = new Set<string>();
   return findings.filter((f) => {
-    const key = `${f.id}\0${f.file}\0${f.line}`;
+    const key = `${f.id}\0${f.file}\0${f.line}${f.id === "no-new-comments" ? `\0${f.message}` : ""}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -675,7 +719,8 @@ export function runHygiene(opts: Options): Report {
     const skip = ignoredBy(ignore);
     const skipGlobs = ignore.map(ignoreRoot);
     base = opts.base ?? repoBase ?? DEFAULT_BASE;
-    const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
+    const changes = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
+    const ranges = changes?.ranges;
     if (ranges) for (const f of [...ranges.keys()]) if (skip(f)) ranges.delete(f);
     const files = ranges ? [...ranges.keys()].filter((f) => existsSync(join(root, f))) : undefined;
     const repoSg = join(root, "sgconfig.yml");
@@ -688,6 +733,7 @@ export function runHygiene(opts: Options): Report {
       if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
       if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env, skipGlobs));
     }
+    if (changes && !disabled.has("no-new-comments")) findings.push(...newCommentFindings(root, changes, env));
     let scan: CopyScan | undefined;
     if (!disabled.has("duplicates")) {
       scan = scanCopies(root, globalDir, env, skipGlobs);
@@ -722,7 +768,8 @@ export function formatReport(r: Report): string {
     ...r.findings.map((f) => printable(`${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`)),
     ...r.notes.map((n) => `note: ${printable(n)}`),
   ];
-  if (r.findings.length && !r.errors.length) lines.push(HOW_TO_REACT);
+  if (!r.errors.length && r.findings.some((f) => f.id !== "no-new-comments")) lines.push(HOW_TO_REACT);
+  if (!r.errors.length && r.findings.some((f) => f.id === "no-new-comments")) lines.push(COMMENT_ADVICE);
   lines.push(verdict(r));
   return lines.join("\n");
 }
