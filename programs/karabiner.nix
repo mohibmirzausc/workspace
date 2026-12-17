@@ -19,6 +19,24 @@ let
       }
     ];
   };
+  capsModifiers = { mandatory = [ "control" "option" "command" ]; optional = [ "shift" "fn" ]; };
+  topRowAsMedia = {
+    f1 = [ { consumer_key_code = "display_brightness_decrement"; } { apple_vendor_keyboard_key_code = "brightness_down"; } { apple_vendor_top_case_key_code = "brightness_down"; } ];
+    f2 = [ { consumer_key_code = "display_brightness_increment"; } { apple_vendor_keyboard_key_code = "brightness_up"; } { apple_vendor_top_case_key_code = "brightness_up"; } ];
+    f3 = [ { apple_vendor_keyboard_key_code = "mission_control"; } { apple_vendor_keyboard_key_code = "expose_all"; } ];
+    f4 = [ { apple_vendor_keyboard_key_code = "spotlight"; } { apple_vendor_keyboard_key_code = "launchpad"; } ];
+    f5 = [ { consumer_key_code = "dictation"; } { apple_vendor_top_case_key_code = "illumination_down"; } ];
+  };
+  capsTopRowAsF = key: map (media: {
+    type = "basic";
+    from = media // { modifiers = capsModifiers; };
+    to = [{ key_code = key; modifiers = [ "right_control" "right_option" "right_command" "fn" ]; }];
+  }) topRowAsMedia.${key};
+  capsF5AsMedia = command: mandatory: map (media: {
+    type = "basic";
+    from = media // { modifiers = { inherit mandatory; optional = [ "fn" ]; }; };
+    to = [{ shell_command = command; }];
+  }) topRowAsMedia.f5;
 in
 {
   # Karabiner-Elements configuration
@@ -144,7 +162,8 @@ in
                     key_code = key;
                     modifiers = [ "right_control" "right_option" "right_command" "fn" ];
                   }];
-                }) [ "f1" "f2" "f3" "f4" ];
+                }) [ "f1" "f2" "f3" "f4" ]
+                ++ lib.concatMap capsTopRowAsF [ "f1" "f2" "f3" "f4" ];
               }
               {
                 description = "Caps Lock+6 → OmniWM workspace 11 (+Shift moves the window)";
@@ -210,7 +229,9 @@ in
                     };
                     to = [{ shell_command = "/opt/homebrew/bin/omniwmctl command switch-workspace 10"; }];
                   }
-                ];
+                ]
+                ++ capsF5AsMedia "/opt/homebrew/bin/omniwmctl command move-to-workspace 10" [ "control" "option" "command" "shift" ]
+                ++ capsF5AsMedia "/opt/homebrew/bin/omniwmctl command switch-workspace 10" [ "control" "option" "command" ];
               }
               {
                 description = "Caps Lock+U → jump to the Claude session that needs you";
