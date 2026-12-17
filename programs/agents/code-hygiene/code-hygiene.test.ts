@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1486,7 +1486,7 @@ describe("new comments in change modes (the no-comments rule, whatever made the 
     git(dir, "commit", "-q", "-m", "topic");
     return dir;
   };
-  const comments = (r: Report) => r.findings.filter((f) => f.id === "no-new-comments").map((f) => `${f.file}:${f.line} ${f.message.replace(/ \(no new comments.*$/, "")}`);
+  const comments = (r: Report) => r.findings.filter((f) => f.id === "no-new-comments").map((f) => `${f.file}:${f.line} ${f.message}`);
 
   it("--base reports each added comment line with its line number, not old or moved ones", () => {
     const dir = topic({ "a.ts": "// old note\nexport const a = 1;\n", "b.py": "x = 1\n" }, { "a.ts": "export const a = 2;\n// old note\nconst b = 3; // why b\n", "b.py": "x = 1\n# why x\n" });
@@ -1525,9 +1525,50 @@ describe("new comments in change modes (the no-comments rule, whatever made the 
     assert.deepEqual(comments(runHygiene({ cwd: skip, mode: "base", base: "main" })), []);
   });
 
+  it("a renamed and edited file is compared with its old name", () => {
+    const dir = repo({ "old.ts": "// note one\nexport const a = 1;\n// note two\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    git(dir, "mv", "old.ts", "new.ts");
+    write(dir, { "new.ts": "// note one\nexport const a = 2;\n// note two\n" });
+    git(dir, "add", "-A");
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "staged" })), []);
+    git(dir, "commit", "-q", "-m", "rename");
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), []);
+  });
+
+  it("symlinks and folders in the change are not read as files", () => {
+    const dir = repo({ "real.ts": "// old note\nexport const r = 1;\n", "sub/x.ts": "export const x = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    symlinkSync("real.ts", join(dir, "link.ts"));
+    symlinkSync("sub", join(dir, "subdir"));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "links");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.deepEqual(r.errors, []);
+    assert.deepEqual(comments(r), []);
+  });
+
+  it("every added comment line is reported, even several that are not on an added line", () => {
+    const dir = topic({ "a.ts": "const a = 1;\nconst b = 2;\n" }, { "a.ts": "/*\nconst a = 1;\nconst b = 2;\n*/\n" });
+    assert.equal(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })).length, 4);
+  });
+
+  it("a comment's line is found by the comment itself, not by text inside a string", () => {
+    const dir = topic({ "a.py": "x = 1\n" }, { "a.py": "x = 1\ns = 'see # why'\n# why\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.py:3 new comment: # why"]);
+  });
+
+  it("the report gives comment advice once, not the copy advice", () => {
+    const dir = topic({ "a.ts": "export const a = 1;\n" }, { "a.ts": "// one\n// two\nexport const a = 1;\n" });
+    const text = formatReport(runHygiene({ cwd: dir, mode: "base", base: "main" }));
+    assert.equal(text.match(/docstrings count/g)?.length, 1, text);
+    assert.ok(!text.includes("reuse the existing helper"), text);
+    assert.match(text, /a\.ts:1: \[global\/no-new-comments\] new comment: \/\/ one$/m);
+  });
+
   it("the finding says what to do instead", () => {
     const dir = topic({ "a.ts": "export const a = 1;\n" }, { "a.ts": "// why\nexport const a = 1;\n" });
     const f = runHygiene({ cwd: dir, mode: "base", base: "main" }).findings.find((x) => x.id === "no-new-comments");
-    assert.match(String(f?.message), /names|commit message/);
+    assert.match(formatReport(runHygiene({ cwd: dir, mode: "base", base: "main" })), /names|commit message/);
   });
 });
