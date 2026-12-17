@@ -247,7 +247,7 @@ function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, ski
   }
 }
 
-const RUST_CFG_START = /^\s*#\[cfg\(/;
+const RUST_CFG_START = /^\s*#\[cfg\s*\(/;
 
 function cfgTerms(list: string): string[] {
   const terms: string[] = [];
@@ -262,12 +262,12 @@ function cfgTerms(list: string): string[] {
       from = k + 1;
     }
   }
-  return [...terms, list.slice(from).trim()];
+  return [...terms, list.slice(from).trim()].filter(Boolean);
 }
 
 function onlyInTests(predicate: string): boolean {
   if (predicate === "test") return true;
-  const call = /^(any|all)\(([\s\S]*)\)$/.exec(predicate);
+  const call = /^(any|all)\s*\(([\s\S]*)\)$/.exec(predicate);
   if (!call) return false;
   const terms = cfgTerms(call[2]!);
   if (call[1] === "all") return terms.some(onlyInTests);
