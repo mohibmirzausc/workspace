@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
-import { addedLines, formatReport, runHygiene, rustTestRegions } from "./code-hygiene.ts";
+import { addedLines, formatReport, type Report, runHygiene, rustTestRegions } from "./code-hygiene.ts";
 
 const CLI = join(import.meta.dirname, "code-hygiene.ts");
 const scratchLog = () => join(mkdtempSync(join(tmpdir(), "code-hygiene-log-")), "runs.jsonl");
@@ -1474,5 +1474,60 @@ describe("qlty smells", () => {
   it("--json has the smells count", needsQlty, () => {
     const out = cliWith({ CODE_HYGIENE_QLTY: QLTY }, repo({ "src/a.ts": deep("route") }), "--json");
     assert.equal(JSON.parse(out.stdout).smells, 1);
+  });
+});
+
+describe("new comments in change modes (the no-comments rule, whatever made the edit)", () => {
+  const topic = (files: Record<string, string>, changed: Record<string, string>) => {
+    const dir = repo(files);
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, changed);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    return dir;
+  };
+  const comments = (r: Report) => r.findings.filter((f) => f.id === "no-new-comments").map((f) => `${f.file}:${f.line} ${f.message.replace(/ \(no new comments.*$/, "")}`);
+
+  it("--base reports each added comment line with its line number, not old or moved ones", () => {
+    const dir = topic({ "a.ts": "// old note\nexport const a = 1;\n", "b.py": "x = 1\n" }, { "a.ts": "export const a = 2;\n// old note\nconst b = 3; // why b\n", "b.py": "x = 1\n# why x\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.ts:3 new comment: // why b", "b.py:2 new comment: # why x"]);
+  });
+
+  it("an added copy of an unchanged comment gets its own line number", () => {
+    const dir = topic({ "a.ts": "// same\nexport const a = 1;\n" }, { "a.ts": "// same\nexport const a = 1;\n// same\nexport const b = 2;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.ts:3 new comment: // same"]);
+  });
+
+  it("--base counts uncommitted and untracked files too", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    write(dir, { "a.ts": "// added\nexport const a = 1;\n", "new.sh": "#!/bin/sh\n# says hi\necho hi\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), ["a.ts:1 new comment: // added", "new.sh:2 new comment: # says hi"]);
+  });
+
+  it("--staged compares the index with HEAD", () => {
+    const dir = repo({ "a.ts": "export const a = 1;\n" });
+    write(dir, { "a.ts": "/* staged */\nexport const a = 1;\n" });
+    git(dir, "add", "a.ts");
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "staged" })), ["a.ts:1 new comment: /* staged */"]);
+  });
+
+  it("tool directives are not comments, and full mode does not look", () => {
+    const dir = topic({ "a.py": "x = 1\n" }, { "a.py": "import y  # type: ignore\nx = 1\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: dir, mode: "base", base: "main" })), []);
+    const full = repo({ "a.ts": "// some note\nexport const a = 1;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: full })), []);
+  });
+
+  it("a repo can switch it off with no-new-comments, and ignored folders are skipped", () => {
+    const off = topic({ "a.ts": "export const a = 1;\n", ".code-hygiene.json": '{ "disable": ["no-new-comments"] }\n' }, { "a.ts": "// ok here\nexport const a = 1;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: off, mode: "base", base: "main" })), []);
+    const skip = topic({ "a.ts": "export const a = 1;\n", ".code-hygiene.json": '{ "ignore": ["vendor"] }\n' }, { "vendor/x.ts": "// vendored\nexport const x = 1;\n" });
+    assert.deepEqual(comments(runHygiene({ cwd: skip, mode: "base", base: "main" })), []);
+  });
+
+  it("the finding says what to do instead", () => {
+    const dir = topic({ "a.ts": "export const a = 1;\n" }, { "a.ts": "// why\nexport const a = 1;\n" });
+    const f = runHygiene({ cwd: dir, mode: "base", base: "main" }).findings.find((x) => x.id === "no-new-comments");
+    assert.match(String(f?.message), /names|commit message/);
   });
 });

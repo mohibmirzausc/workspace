@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, appendFileSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
+import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
@@ -551,13 +552,15 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   return kept.length;
 }
 
-function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Ranges {
+type Changes = { ranges: Ranges; from: string };
+
+function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.ProcessEnv, notes: string[]): Changes {
   if (mode === "staged") {
     const staged = git(["diff", "--cached", "--name-only", "-z"], root, env).split("\0").filter(Boolean);
     const unstaged = new Set(git(["diff", "--name-only", "-z"], root, env).split("\0").filter(Boolean));
     const both = staged.filter((f) => unstaged.has(f));
     if (both.length) throw new SetupError(`unstaged changes in ${both.slice(0, 5).join(", ")}${both.length > 5 ? " and more" : ""}. --staged reads the files on disk, so stage them (git add) or check with --base instead.`);
-    return addedLines(git([...GIT_DIFF, "--cached"], root, env));
+    return { ranges: addedLines(git([...GIT_DIFF, "--cached"], root, env)), from: "HEAD" };
   }
   const mb = run("git", ["merge-base", "--end-of-options", ref, "HEAD"], root, env);
   if (mb.status !== 0) throw new SetupError(`git merge-base ${ref} HEAD failed: ${mb.stderr.trim() || "no common commit"}`);
@@ -565,7 +568,31 @@ function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.Proces
   if (mergeBase === git(["rev-parse", "HEAD"], root, env).trim()) notes.push(`base ${ref} is at HEAD: only uncommitted lines were checked`);
   const ranges = addedLines(git([...GIT_DIFF, mergeBase], root, env));
   for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"], root, env).split("\0").filter(Boolean)) ranges.set(f, [WHOLE_FILE]);
-  return ranges;
+  return { ranges, from: mergeBase };
+}
+
+const NEW_COMMENT_HELP = "no new comments: say it with names or tests, the why in the commit message";
+
+function textAt(ref: string, file: string, root: string, env: NodeJS.ProcessEnv): string {
+  return run("git", ["show", `${ref}:${file}`], root, env).stdout;
+}
+
+function newCommentFindings(root: string, from: string, ranges: Ranges, env: NodeJS.ProcessEnv): Finding[] {
+  const findings: Finding[] = [];
+  for (const file of ranges.keys()) {
+    const path = join(root, file);
+    if (!existsSync(path) || lstatSync(path).size > MAX_BYTES) continue;
+    const after = readFileSync(path, "utf8");
+    const lines = after.split("\n");
+    const used = new Set<number>();
+    for (const comment of addedComments(textAt(from, file, root, env), after, file)) {
+      const at = lines.findIndex((l, i) => !used.has(i) && l.includes(comment) && touches(ranges, file, i + 1, i + 1));
+      if (at >= 0) used.add(at);
+      const line = at >= 0 ? at + 1 : (ranges.get(file)?.[0]?.[0] ?? 1);
+      findings.push({ layer: "global", id: "no-new-comments", file, line, message: `new comment: ${comment} (${NEW_COMMENT_HELP})` });
+    }
+  }
+  return findings;
 }
 
 function dedupe(findings: Finding[]): Finding[] {
@@ -675,7 +702,8 @@ export function runHygiene(opts: Options): Report {
     const skip = ignoredBy(ignore);
     const skipGlobs = ignore.map(ignoreRoot);
     base = opts.base ?? repoBase ?? DEFAULT_BASE;
-    const ranges = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
+    const changes = mode === "full" ? undefined : changedRanges(root, mode, base, env, notes);
+    const ranges = changes?.ranges;
     if (ranges) for (const f of [...ranges.keys()]) if (skip(f)) ranges.delete(f);
     const files = ranges ? [...ranges.keys()].filter((f) => existsSync(join(root, f))) : undefined;
     const repoSg = join(root, "sgconfig.yml");
@@ -688,6 +716,7 @@ export function runHygiene(opts: Options): Report {
       if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
       if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env, skipGlobs));
     }
+    if (changes && !disabled.has("no-new-comments")) findings.push(...newCommentFindings(root, changes.from, changes.ranges, env));
     let scan: CopyScan | undefined;
     if (!disabled.has("duplicates")) {
       scan = scanCopies(root, globalDir, env, skipGlobs);
