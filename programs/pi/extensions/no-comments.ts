@@ -19,6 +19,7 @@ type Syntax = {
   regex?: boolean;
   charLiteral?: boolean;
   nixEscapes?: boolean;
+  docstrings?: boolean;
 };
 
 const C_LIKE: Syntax = { line: ["//"], block: ["/*", "*/"], strings: ['"'], multiline: [], escapes: true, notAfter: ":", charLiteral: true };
@@ -26,7 +27,7 @@ const SCRIPT: Syntax = { line: ["//"], block: ["/*", "*/"], strings: ['"', "'", 
 const GO: Syntax = { ...C_LIKE, strings: ['"', "`"], multiline: ["`"], noEscapeIn: ["`"] };
 const TEXT_BLOCKS: Syntax = { ...C_LIKE, strings: ['"""', '"'], multiline: ['"""'] };
 const GROOVY: Syntax = { ...C_LIKE, strings: ['"""', "'''", '"', "'"], multiline: ['"""', "'''"], charLiteral: false };
-const PYTHON: Syntax = { line: ["#"], strings: ['"""', "'''", '"', "'"], multiline: ['"""', "'''"], escapes: true };
+const PYTHON: Syntax = { line: ["#"], strings: ['"""', "'''", '"', "'"], multiline: ['"""', "'''"], escapes: true, docstrings: true };
 const SHELL: Syntax = { line: ["#"], hashNeedsSpace: true, strings: ['"', "'"], multiline: ['"', "'"], escapes: true, noEscapeIn: ["'"], heredoc: "shell" };
 const HASH: Syntax = { line: ["#"], hashNeedsSpace: true, strings: ['"', "'"], multiline: [], escapes: true };
 const RUBY: Syntax = { ...HASH, heredoc: "strict" };
@@ -176,10 +177,17 @@ function indentOf(line: string): number {
   return line.length - line.trimStart().length;
 }
 
+const bracketBalance = (code: string) => (code.match(/[([{]/g) ?? []).length - (code.match(/[)\]}]/g) ?? []).length;
+
 function scan(text: string, syntax: Syntax): string[] {
   const found: string[] = [];
   let inBlock = false;
   let inString: string | undefined;
+  let inDoc = false;
+  let expectDoc = syntax.docstrings === true;
+  let pendingDoc: string[] = [];
+  let header = false;
+  let headerDepth = 0;
   let heredoc: { term: string; indented: boolean } | undefined;
   let yamlIndent: number | undefined;
   const templates: number[] = [];
@@ -201,6 +209,9 @@ function scan(text: string, syntax: Syntax): string[] {
     let tail = "";
     let regexFailures = 0;
     let sawCode = false;
+    let docLine = inDoc;
+    let docEnd: number | undefined;
+    let bare = "";
     const closeSegment = () => {
       if (segment.trim()) segments.push(segment.trim());
       segment = "";
@@ -209,6 +220,11 @@ function scan(text: string, syntax: Syntax): string[] {
       code += s;
       tail = (tail + s).slice(-32);
       if (s.trim()) sawCode = true;
+    };
+    const take = (s: string) => (inDoc ? (segment += s) : addCode(s));
+    const closeDoc = () => {
+      if (segment.trim()) pendingDoc.push(segment.trim());
+      segment = "";
     };
     let i = 0;
     while (i < line.length) {
@@ -244,17 +260,23 @@ function scan(text: string, syntax: Syntax): string[] {
           continue;
         }
         if (syntax.escapes && !syntax.noEscapeIn?.includes(delimiter) && line[i] === "\\") {
-          addCode(line.slice(i, i + 2));
+          take(line.slice(i, i + 2));
           i += 2;
           continue;
         }
         if (line.startsWith(delimiter, i)) {
           inString = undefined;
-          addCode(delimiter);
+          take(delimiter);
           i += delimiter.length;
+          if (inDoc) {
+            inDoc = false;
+            expectDoc = false;
+            closeDoc();
+            docEnd = code.length;
+          }
           continue;
         }
-        addCode(line[i]);
+        take(line[i]);
         i += 1;
         continue;
       }
@@ -287,6 +309,15 @@ function scan(text: string, syntax: Syntax): string[] {
         continue;
       }
       const delimiter = syntax.strings.find((d) => line.startsWith(d, i));
+      if (delimiter && syntax.docstrings && expectDoc && /^[rRuU]?$/.test(code.trim())) {
+        segment = code.trim() + delimiter;
+        code = "";
+        inString = delimiter;
+        inDoc = true;
+        docLine = true;
+        i += delimiter.length;
+        continue;
+      }
       if (delimiter && (!syntax.yaml || /(^|[:\-[,{?])$/.test(tail.trimEnd()) || !sawCode)) {
         inString = delimiter;
         addCode(delimiter);
@@ -300,11 +331,29 @@ function scan(text: string, syntax: Syntax): string[] {
           inString = "`";
         } else templates[templates.length - 1] -= 1;
       }
+      bare += line[i];
       addCode(line[i]);
       i += 1;
     }
+    if (inDoc) closeDoc();
     if (inBlock) closeSegment();
+    if (docEnd !== undefined) {
+      const rest = code.slice(docEnd).trim();
+      if (rest === "" || rest.startsWith(";")) found.push(...pendingDoc);
+      pendingDoc = [];
+    }
     if (inString !== undefined && !syntax.multiline.includes(inString)) inString = undefined;
+    if (inString === undefined) inDoc = false;
+    if (syntax.docstrings && !docLine && inString === undefined && code.trim() !== "") {
+      const statement = code.trim();
+      if (!header && /^(async\s+def|def|class)\b/.test(statement)) {
+        header = true;
+        headerDepth = 0;
+      }
+      if (header) headerDepth += bracketBalance(bare);
+      expectDoc = header && headerDepth <= 0 && statement.endsWith(":");
+      if (header && headerDepth <= 0) header = false;
+    }
     if (syntax.heredoc && !inBlock && inString === undefined) heredoc = heredocStart(code, syntax.heredoc);
     if (syntax.yaml && /(^|:|-)\s*(?:[&!]\S*\s+)*[|>][-+0-9]*$/.test(code.trimEnd())) yamlIndent = blockParentIndent(line);
     for (const s of segments) if (!isDirective(s, code, syntax)) found.push(s);
@@ -413,6 +462,7 @@ function reason(path: string, lines: string[]): string {
     "Let names, small functions and tests say what the code does; put the why in the commit message or PR description.",
     "Leave existing comments as they are: do not delete or reword them to get past this check (a reworded comment counts as new).",
     "Lines a tool reads are allowed when the comment is only the directive (shebang, //go:build, @ts-expect-error, eslint-disable, # shellcheck disable=, # type: ignore, //nolint, licence headers).",
+    "Python docstrings count as comments: remove a new docstring the same way.",
     "If a flagged line is not a comment (for example text in a string), tell the user.",
   ].join("\n");
 }
