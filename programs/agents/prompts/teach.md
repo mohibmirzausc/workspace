@@ -1,6 +1,9 @@
+---
+argument-hint: "[what to teach]"
+---
 # School Mode: Explain This Code (No Questions)
 
-Teach me {{TARGET}} like I'm in school. Start from the beginning and go slowly.
+Teach me $ARGUMENTS like I'm in school. Start from the beginning and go slowly.
 
 1) Give a 5–10 line big-picture overview.
 2) Then explain the code in blocks of 5–20 lines, line-by-line.
@@ -13,7 +16,7 @@ Be patient, structured, and avoid skipping steps.
 
 ---
 
-**TARGET defaults to "this code" if not specified.**
+If nothing follows "Teach me" above, teach the code currently in context.
 
 Usage examples:
 - `/teach` - teaches the current code in context
