@@ -59,7 +59,7 @@ nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` 
 - With `--staged` or `--base`, the smells are on your new lines. Simplify them when that is cheap: split the
   function, return early, name the condition, reuse the other copy. Mention any shown smell you leave in your report.
 - Do not refactor old code you did not touch unless the user asks. In full mode, smells are information.
-- Many returns and whole-file complexity are hidden by default (`hidden (rarely worth acting on; --all-smells shows them)`); you need not mention them. Use
+- Nesting, many returns, whole-file complexity and function complexity under 25 are hidden by default (`weaker smells hidden (…; rarely worth acting on; --all-smells shows them)`); you need not mention them. Use
   `--all-smells` only when you are splitting or restructuring a big file, not on every run.
 - `note: qlty smells not checked: ...` is not a failure. Hygiene was still checked: do not report it as
   unchecked. (A sandboxed shell, Linux, or an old install can cause it.)
