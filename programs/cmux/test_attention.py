@@ -24,11 +24,24 @@ def ow_workspaces():
             [(1, "💼"), (2, "2 alloc"), (5, "luke pr review"), (6, "F1 dotfiles"), (7, "F2"), (8, "8")]]
 
 
-def tree(*windows):
-    """windows: (window id, selected tab id, [(tab id, title)])"""
-    return {"windows": [{"id": wid, "selected_workspace_id": sel,
-                         "workspaces": [{"id": t, "title": title} for t, title in tabs]}
-                        for wid, sel, tabs in windows]}
+def snap(*windows, rooms=None, terminals=()):
+    rooms = rooms if rooms is not None else {"default": "Default"}
+    workspaces, placements, records = [], [], []
+    for wid, sel, tabs in windows:
+        for ws, name, room in tabs:
+            workspaces.append({"id": ws, "name": name, "extra": {"key": "k-" + ws}})
+            placements.append({"room_id": room, "workspace": {"workspace_id": ws}})
+        records.append({"window_id": wid, "record": {"open": True, "workspace_key": "k-" + sel,
+                                                     "workspace_keys": ["k-" + t[0] for t in tabs]}})
+    return {
+        "workspaces": workspaces,
+        "screens": [{"id": "scr-" + ws, "workspace_id": ws} for _, ws in terminals],
+        "panes": [{"id": "pane-" + ws, "screen_id": "scr-" + ws} for _, ws in terminals],
+        "tabs": [{"id": "tab-" + t, "pane_id": "pane-" + ws} for t, ws in terminals],
+        "terminals": [{"id": t, "tab_id": "tab-" + t} for t, _ in terminals],
+        "extra": {"state": {"rooms": [{"id": k, "name": v} for k, v in rooms.items()],
+                            "workspace_placements": placements, "window_records": records}},
+    }
 
 
 class Keys(unittest.TestCase):
@@ -86,95 +99,78 @@ class Subtitle(unittest.TestCase):
 
 
 class Mapping(unittest.TestCase):
-    def test_every_tab_goes_where_its_window_is(self):
-        t = tree(("W1", "t1", [("t1", "dotfiles"), ("t2", "other tab")]),
-                 ("W2", "t3", [("t3", "alloc")]))
-        ow = [ow_win("ow1", 11, "dotfiles", 6), ow_win("ow2", 12, "alloc", 2)]
+    ROOMS = {"default": "Default", "r1": "Dotfiles", "r2": "Alloc"}
+
+    def test_every_workspace_goes_where_its_window_is(self):
+        t = snap(("W1", "t1", [("t1", "dotfiles", "r1"), ("t2", "other tab", "r1")]),
+                 ("W2", "t3", [("t3", "alloc", "r2")]), rooms=self.ROOMS)
+        ow = [ow_win("ow1", 11, "Dotfiles — dotfiles", 6), ow_win("ow2", 12, "Alloc — alloc", 2)]
         m = a.map_workspaces(t, ow, ow_workspaces(), {})
         self.assertEqual(m["t1"], {"window": "W1", "ow": "ow1", "ws": 6, "key": "F1", "label": "dotfiles"})
         self.assertEqual(m["t2"]["ws"], 6)
         self.assertEqual(m["t3"]["key"], "2")
 
+    def test_title_follows_the_selected_workspace(self):
+        t = snap(("W1", "t2", [("t1", "one", "r1"), ("t2", "two", "r1")]), rooms=self.ROOMS)
+        self.assertEqual(a.map_workspaces(t, [ow_win("ow1", 11, "Dotfiles — two", 6)], ow_workspaces(), {})["t1"]["ws"], 6)
+        self.assertIsNone(a.map_workspaces(t, [ow_win("ow1", 11, "Dotfiles — one", 6)], ow_workspaces(), {})["t1"]["ws"])
+
+    def test_bare_workspace_name_is_tried_too(self):
+        t = snap(("W1", "t1", [("t1", "solo", "default")]), rooms={"default": "Default"})
+        self.assertEqual(a.map_workspaces(t, [ow_win("ow1", 11, "solo", 8)], ow_workspaces(), {})["t1"]["ws"], 8)
+
     def test_live_title_wins_over_omniwm_stale_one(self):
-        t = tree(("W1", "t1", [("t1", "renamed")]))
-        ow = [ow_win("ow1", 11, "old name", 6)]
-        m = a.map_workspaces(t, ow, ow_workspaces(), {11: "renamed"})
+        t = snap(("W1", "t1", [("t1", "renamed", "r1")]), rooms=self.ROOMS)
+        m = a.map_workspaces(t, [ow_win("ow1", 11, "old name", 6)], ow_workspaces(), {11: "Dotfiles — renamed"})
         self.assertEqual(m["t1"]["ws"], 6)
 
     def test_ambiguous_title_is_not_guessed(self):
-        t = tree(("W1", "t1", [("t1", "same")]), ("W2", "t2", [("t2", "same")]))
-        ow = [ow_win("ow1", 11, "same", 6), ow_win("ow2", 12, "same", 2)]
+        t = snap(("W1", "t1", [("t1", "same", "r1")]), ("W2", "t2", [("t2", "same", "r1")]), rooms=self.ROOMS)
+        ow = [ow_win("ow1", 11, "Dotfiles — same", 6), ow_win("ow2", 12, "Dotfiles — same", 2)]
         m = a.map_workspaces(t, ow, ow_workspaces(), {})
         self.assertIsNone(m["t1"]["ws"])
         self.assertIsNone(m["t2"]["ow"])
+        m = a.map_workspaces(t, ow + [ow_win("ow3", 13, "same", 8)], ow_workspaces(), {})
+        self.assertIsNone(m["t1"]["ws"], "an ambiguous full title must not fall back to the bare name")
 
     def test_non_cmux_window_with_same_title_is_ignored(self):
-        t = tree(("W1", "t1", [("t1", "dotfiles")]))
-        ow = [ow_win("ow1", 11, "dotfiles", 6), ow_win("ow9", 19, "dotfiles", 3, app="Google Chrome")]
+        t = snap(("W1", "t1", [("t1", "dotfiles", "r1")]), rooms=self.ROOMS)
+        ow = [ow_win("ow1", 11, "Dotfiles — dotfiles", 6), ow_win("ow9", 19, "Dotfiles — dotfiles", 3, app="Google Chrome")]
         self.assertEqual(a.map_workspaces(t, ow, ow_workspaces(), {})["t1"]["ws"], 6)
+
+    def test_workspace_in_a_closed_window_is_unplaced_not_dropped(self):
+        t = snap(("W1", "t1", [("t1", "x", "r1")]), rooms=self.ROOMS)
+        t["extra"]["state"]["window_records"][0]["record"]["open"] = False
+        self.assertEqual(a.map_workspaces(t, [ow_win("ow1", 11, "Dotfiles — x", 6)], [], {}),
+                         {"t1": {"window": None, "ow": None, "ws": None, "key": None, "label": None}})
 
     def test_garbage_in(self):
         self.assertEqual(a.map_workspaces(None, None, None, None), {})
-        self.assertEqual(a.map_workspaces({"windows": [None, 3, {"workspaces": [None]}]}, [], [], {}), {})
-        m = a.map_workspaces(tree(("W1", "missing", [("t1", "x")])), None, None, None)
+        bad = {"workspaces": [None, 3, {"id": "x"}], "extra": {"state": {"window_records": [None, {"record": None}, {"window_id": "W"}]}}}
+        self.assertEqual(a.map_workspaces(bad, [], [], {}), {"x": {"window": None, "ow": None, "ws": None, "key": None, "label": None}})
+        m = a.map_workspaces(snap(("W1", "missing", [("t1", "x", "r1")]), rooms=self.ROOMS), None, None, None)
         self.assertIsNone(m["t1"]["ws"])
 
 
-def sessions(*rows, active=None):
-    """rows: (session id, workspace, lifecycle, pid)"""
-    doc = {"sessions": {sid: {"workspaceId": ws, "agentLifecycle": life, "pid": pid}
-                        for sid, ws, life, pid in rows}}
-    doc["activeSessionsByWorkspace"] = active if active is not None else {
-        ws: {"sessionId": sid} for sid, ws, _, _ in rows}
-    return doc
+class Attention(unittest.TestCase):
+    QUEUE = {"queue": [{"kind": "blocked", "workspace_id": "A"}, {"kind": "requested", "workspace_id": "B"},
+                       {"kind": "done", "workspace_id": "C"}, {"kind": "notification", "workspace_id": "D"},
+                       {"kind": "done", "workspace_id": "A"}, {"kind": "blocked", "workspace_id": "gone"},
+                       None, {"kind": "blocked"}, {"kind": "blocked", "workspace_id": ["A"]}]}
 
+    def test_act_kinds_need_the_person_the_rest_are_finished(self):
+        need, done = a.attention_workspaces(self.QUEUE, {"A", "B", "C", "D"})
+        self.assertEqual(need, {"A", "B"})
+        self.assertEqual(done, {"C", "D"})
 
-class Waiting(unittest.TestCase):
-    def test_needs_input(self):
-        doc = sessions(("s1", "A", "needsInput", 1), ("s2", "B", "running", 2), ("s3", "C", "idle", 3))
-        self.assertEqual(a.waiting_workspaces(doc, {"A", "B", "C"}, alive=lambda p, st: True), {"A"})
+    def test_items_and_bare_list_shapes(self):
+        entries = self.QUEUE["queue"]
+        self.assertEqual(a.attention_workspaces({"items": entries}, {"A", "C"}), ({"A"}, {"C"}))
+        self.assertEqual(a.attention_workspaces(entries, {"A", "C"}), ({"A"}, {"C"}))
 
-    def test_closed_workspace_does_not_count(self):
-        doc = sessions(("s1", "A", "needsInput", 1))
-        self.assertEqual(a.waiting_workspaces(doc, {"B"}, alive=lambda p, st: True), set())
-
-    def test_superseded_session_does_not_count(self):
-        # The store keeps an old session that asked a question, then a new
-        # session took over the workspace (the case seen live).
-        doc = sessions(("old", "A", "needsInput", 1), ("new", "A", "running", 2),
-                       active={"A": {"sessionId": "new"}})
-        self.assertEqual(a.waiting_workspaces(doc, {"A"}, alive=lambda p, st: True), set())
-
-    def test_dead_process_does_not_count(self):
-        doc = sessions(("s1", "A", "needsInput", 1))
-        self.assertEqual(a.waiting_workspaces(doc, {"A"}, alive=lambda p, st: False), set())
-
-    def test_malformed_store(self):
-        for doc in (None, [], {"sessions": []}, {"sessions": {"x": None}},
-                    {"sessions": {"x": {"agentLifecycle": "needsInput"}}, "activeSessionsByWorkspace": []}):
-            self.assertEqual(a.waiting_workspaces(doc, {"A"}), set())
-
-    def test_alive_real_pid(self):
-        self.assertTrue(a._alive(os.getpid()))
-        self.assertTrue(a._alive(None))
-        me = a._started(os.getpid())
-        self.assertIsNotNone(me)
-        self.assertTrue(a._alive(os.getpid(), me))
-
-    def test_reused_pid_is_not_alive(self):
-        # Same pid, different start time: another process took the pid.
-        self.assertFalse(a._alive(os.getpid(), 1000.0, started=lambda p: 5000.0))
-        self.assertTrue(a._alive(os.getpid(), 5001.0, started=lambda p: 5000.0))
-        # Start time unknown: fall back to the bare pid check.
-        self.assertTrue(a._alive(os.getpid(), 1000.0, started=lambda p: None))
-
-
-class Unread(unittest.TestCase):
-    def test_only_unread_on_live_workspaces(self):
-        notes = [{"workspace_id": "A", "is_read": False}, {"workspace_id": "B", "is_read": True},
-                 {"workspace_id": "gone", "is_read": False}, None, {"is_read": False}]
-        self.assertEqual(a.unread_workspaces(notes, {"A", "B"}), {"A"})
-        self.assertEqual(a.unread_workspaces(None, {"A"}), set())
+    def test_garbage(self):
+        for q in (None, {}, "x", [3], {"queue": None}, {"queue": {"items": None}}):
+            self.assertEqual(a.attention_workspaces(q, {"A"}), (set(), set()))
 
 
 class Summary(unittest.TestCase):
@@ -258,27 +254,23 @@ class Hook(unittest.TestCase):
 
 
 class Jump(unittest.TestCase):
-    def test_newest_unread_on_a_waiting_workspace(self):
-        notes = [
-            {"id": "old", "workspace_id": "A", "is_read": False, "created_at": "2026-09-30T10:00:00Z"},
-            {"id": "new", "workspace_id": "A", "is_read": False, "created_at": "2026-09-30T11:00:00Z"},
-            {"id": "read", "workspace_id": "A", "is_read": True, "created_at": "2026-09-30T12:00:00Z"},
-            {"id": "done", "workspace_id": "B", "is_read": False, "created_at": "2026-09-30T13:00:00Z"},
-        ]
-        self.assertEqual(a.pick_notification(notes, {"A"}), "new")
-        self.assertIsNone(a.pick_notification(notes, {"C"}))
-        self.assertIsNone(a.pick_notification(None, {"A"}))
-        self.assertIsNone(a.pick_notification([{"workspace_id": "A", "is_read": False}], {"A"}))
-
-
-    def test_waiting_without_unread_goes_to_its_window(self):
-        state = {"workspaces": {"A": {"window": "W1", "ws": 8}, "B": {"window": "W2", "ws": 3},
-                                "C": {"window": None, "ws": 1}},
-                 "need": {"workspaces": ["A", "B", "C", "gone"]}}
-        self.assertEqual(a.pick_waiting(state), ("W2", "B"))
-        self.assertIsNone(a.pick_waiting({"need": {"workspaces": []}}))
-        self.assertIsNone(a.pick_waiting(None))
-        self.assertIsNone(a.pick_waiting({"need": [], "workspaces": []}))
+    def test_jump_asks_cmux_for_the_next_attention_target_and_focuses_it(self):
+        d = tempfile.mkdtemp(prefix="attention-test-")
+        log = os.path.join(d, "argv")
+        fake = os.path.join(d, "cmux")
+        with open(fake, "w") as fh:
+            fh.write(f'#!/bin/sh\necho "$*" >> {log}\nexit 0\n')
+        os.chmod(fake, 0o755)
+        old = a.CMUX
+        try:
+            a.CMUX = fake
+            self.assertEqual(a.jump(), 0)
+            a.CMUX = os.path.join(d, "missing")
+            self.assertEqual(a.jump(), 1)
+        finally:
+            a.CMUX = old
+        with open(log) as fh:
+            self.assertEqual(fh.read().strip(), "attention next --focus")
 
 
 class Debounce(unittest.TestCase):
@@ -310,8 +302,8 @@ class Debounce(unittest.TestCase):
 class Events(unittest.TestCase):
     def test_counts_relevant_and_keeps_partial_line(self):
         ev = lambda name, typ="event": json.dumps({"type": typ, "name": name}).encode()  # noqa: E731
-        chunk = b"\n".join([ev("notification.created"), ev("agent.hook.Stop"), ev("x", "heartbeat"),
-                            ev("window.keyed"), b"{broken", b'{"type": "event", "name": "notif'])
+        chunk = b"\n".join([ev("notification.created"), ev("agent.state.changed"), ev("agent.x", "heartbeat"),
+                            ev("notification.y", "ack"), ev("window.keyed"), b"{broken", b'{"type": "event", "name": "notif'])
         hits, rest = a.events_in(b"", chunk)
         self.assertEqual(hits, 2)
         hits, rest = a.events_in(rest, b'ication.read"}\n')

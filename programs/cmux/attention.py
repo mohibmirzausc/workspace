@@ -19,14 +19,6 @@ window's OmniWM window -> OmniWM workspace. The last two hops are the triage
 skill's title join (inventory.py; see its docstring for why titles, and why
 a title shared by two windows is never guessed), imported rather than copied.
 
-What "needs you" means: the session's agentLifecycle is needsInput in cmux's
-own hook-session store, counting only a session that is still the ACTIVE one
-for a workspace that still exists, run by a process that is still alive. The
-store keeps dead sessions forever; without those three checks a session that
-asked a question two days ago in a closed window counted as waiting.
-"Finished" means an unread cmux notification on a workspace that is not
-waiting. Focusing the pane marks it read, which is what clears it.
-
 THE HOOK MUST NEVER BREAK A NOTIFICATION. If it fails, times out or prints bad
 JSON, cmux falls back to the default AND posts a failure alert -- so every
 path, including a watchdog alarm, prints the input back unchanged. It never
@@ -48,7 +40,6 @@ import time
 HOME = os.path.expanduser("~")
 STATE_DIR = os.environ.get("CMUX_ATTENTION_DIR") or os.path.join(HOME, ".cache", "cmux-attention")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
-SESSIONS_FILE = os.path.join(HOME, ".cmuxterm", "claude-hook-sessions.json")
 SKETCHYBAR_EVENT = "cmux_attention_changed"
 
 # Debounce: refresh this long after the LAST event of a burst, but never
@@ -177,94 +168,83 @@ def workspace_labels(ow_workspaces):
     return out
 
 
-def map_workspaces(tree, ow_windows, ow_workspaces, cg):
-    """{cmux workspace id: {"window", "ow", "ws", "key", "label"}}.
+def _dicts(value):
+    if isinstance(value, dict):
+        value = value.get("items")
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
-    Every cmux workspace (sidebar tab) in a window is where its window is.
-    "ow"/"ws" are None when the window cannot be placed: the title join is
-    ambiguous or finds nothing, or inventory.py is not installed.
-    """
+
+def _state(snap):
+    extra = snap.get("extra") if isinstance(snap, dict) else None
+    st = extra.get("state") if isinstance(extra, dict) else None
+    return st if isinstance(st, dict) else {}
+
+
+def window_titles(snap):
+    snap = snap if isinstance(snap, dict) else {}
+    st = _state(snap)
+    by_key = {w["extra"]["key"]: w for w in _dicts(snap.get("workspaces"))
+              if isinstance(w.get("extra"), dict) and isinstance(w["extra"].get("key"), str) and w.get("id")}
+    rooms = {r["id"]: r.get("name") or "" for r in _dicts(st.get("rooms")) if r.get("id")}
+    room_of = {}
+    for p in _dicts(st.get("workspace_placements")):
+        ws = p.get("workspace") if isinstance(p.get("workspace"), dict) else {}
+        if isinstance(ws.get("workspace_id"), str):
+            room_of.setdefault(ws["workspace_id"], p.get("room_id") or "default")
+    out = []
+    for r in _dicts(st.get("window_records")):
+        rec = r.get("record") if isinstance(r.get("record"), dict) else {}
+        if rec.get("open") is False or not r.get("window_id"):
+            continue
+        keys = [k for k in rec.get("workspace_keys") or [] if isinstance(k, str)]
+        ids = [by_key[k]["id"] for k in keys if k in by_key]
+        sel = by_key.get(rec.get("workspace_key"))
+        titles = []
+        if sel and sel.get("name"):
+            space = rooms.get(room_of.get(sel["id"], "default"), "")
+            titles = ([f"{space} — {sel['name']}"] if space else []) + [sel["name"]]
+        out.append((r["window_id"], ids, titles))
+    return out
+
+
+def _omniwm_window(titles, by_title):
+    for title in titles:
+        match, ow, _, _ = inventory.match_title(title, by_title)
+        if match != "none":
+            return ow
+    return None
+
+
+def _unplaced_ids(snap):
+    return [w["id"] for w in _dicts(snap.get("workspaces") if isinstance(snap, dict) else None)
+            if isinstance(w.get("id"), str)]
+
+
+def map_workspaces(snap, ow_windows, ow_workspaces, cg):
     labels = workspace_labels(ow_workspaces)
-    ow_windows = [w for w in ow_windows if isinstance(w, dict)] if isinstance(ow_windows, list) else []
-    by_title = inventory.cmux_by_title(ow_windows, cg if isinstance(cg, dict) else {}) if inventory else {}
+    by_title = inventory.cmux_by_title(_dicts(ow_windows), cg if isinstance(cg, dict) else {}) if inventory else {}
     out = {}
-    for win in (tree or {}).get("windows") or []:
-        if not isinstance(win, dict):
-            continue
-        tabs = [t for t in win.get("workspaces") or [] if isinstance(t, dict) and t.get("id")]
-        sel = next((t for t in tabs if t["id"] == win.get("selected_workspace_id")), None)
-        ow = None
-        if inventory and sel:
-            match, ow, _, _ = inventory.match_title(sel.get("title") or "", by_title)
+    for window, ids, titles in window_titles(snap):
+        ow = _omniwm_window(titles, by_title) if inventory else None
         n = inventory.ws_number(ow) if ow else None
-        for t in tabs:
-            out[t["id"]] = {"window": win.get("id"), "ow": ow.get("id") if ow else None,
-                            "ws": n, "key": key_for(n), "label": labels.get(n)}
+        spot = {"window": window, "ow": ow.get("id") if ow else None, "ws": n, "key": key_for(n), "label": labels.get(n)}
+        out.update({i: dict(spot) for i in ids})
+    for i in _unplaced_ids(snap):
+        out.setdefault(i, {"window": None, "ow": None, "ws": None, "key": None, "label": None})
     return out
 
 
-def _started(pid):
-    """Epoch seconds the process `pid` started, or None if unknown."""
-    try:
-        out = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)],
-                             capture_output=True, text=True, timeout=2,
-                             env=dict(os.environ, LC_ALL="C", LANG="C"))
-        return time.mktime(time.strptime(out.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
-    except (OSError, ValueError, OverflowError, subprocess.SubprocessError):
-        return None
+ACT_KINDS = {"requested", "blocked"}
 
 
-def _alive(pid, started_at=None, started=_started):
-    """Is the process that recorded this session still running?
-
-    A bare pid check is not enough: pids get reused, and a session whose
-    Claude exited would keep counting as waiting for as long as some other
-    process held its old pid. cmux records the start time (pidStartSeconds),
-    so a process with that pid but another start time is a different one.
-    """
-    if type(pid) is not int or pid <= 0:
-        return True  # no pid recorded: nothing says it is dead
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        pass  # EPERM: exists, owned by someone else
-    if type(started_at) not in (int, float):
-        return True
-    actual = started(pid)
-    # ps prints whole seconds; allow for that and a DST-edge wobble.
-    return actual is None or abs(actual - started_at) <= 2
-
-
-def waiting_workspaces(sessions_doc, live, alive=_alive):
-    """cmux workspace ids whose live, active Claude session needs input."""
-    doc = sessions_doc if isinstance(sessions_doc, dict) else {}
-    sessions = doc.get("sessions") if isinstance(doc.get("sessions"), dict) else {}
-    active = doc.get("activeSessionsByWorkspace") if isinstance(doc.get("activeSessionsByWorkspace"), dict) else {}
-    out = set()
-    for sid, s in sessions.items():
-        if not isinstance(s, dict) or s.get("agentLifecycle") != "needsInput":
-            continue
-        ws = s.get("workspaceId")
-        if not isinstance(ws, str):
-            continue
-        cur = active.get(ws)
-        if ws not in live or not isinstance(cur, dict) or cur.get("sessionId") != sid:
-            continue
-        if alive(s.get("pid"), s.get("pidStartSeconds")):
-            out.add(ws)
-    return out
-
-
-def unread_workspaces(notifications, live):
-    """cmux workspace ids with at least one unread notification."""
-    out = set()
-    for n in notifications if isinstance(notifications, list) else []:
-        if (isinstance(n, dict) and n.get("is_read") is False and isinstance(n.get("workspace_id"), str)
-                and n["workspace_id"] in live):
-            out.add(n["workspace_id"])
-    return out
+def attention_workspaces(queue, live):
+    entries = _dicts(queue.get("queue", queue) if isinstance(queue, dict) else queue)
+    need, done = set(), set()
+    for e in entries:
+        ws = e.get("workspace_id")
+        if isinstance(ws, str) and ws in live:
+            (need if e.get("kind") in ACT_KINDS else done).add(ws)
+    return need, done - need
 
 
 def format_keys(numbers, unplaced=False):
@@ -335,25 +315,21 @@ def read_json(path):
 
 def compute(previous=None):
     """The current state, or None if cmux cannot be asked at all."""
-    tree = run_json([CMUX, "--json", "--id-format", "both", "tree", "--all"], 5)
-    if not isinstance(tree, dict):
+    snap = run_json([CMUX, "--json", "session", "snapshot"], 5)
+    if not isinstance(snap, dict):
         return None
-    notifications = run_json([CMUX, "--json", "list-notifications"], 5)
+    queue = run_json([CMUX, "--json", "attention", "list"], 5)
     ow_windows = omniwm("windows", 3, "--fields", "id,window-id,app,title,workspace")
     ow_workspaces = omniwm("workspaces", 3)
     cg = inventory.live_titles() if inventory else {}
-    mapping = map_workspaces(tree, ow_windows, ow_workspaces, cg)
+    mapping = map_workspaces(snap, ow_windows, ow_workspaces, cg)
     if ow_windows is None and previous:
-        # OmniWM is briefly unreachable (restarting): keep the last known
-        # places instead of reporting every session as unplaced.
         old = previous.get("workspaces") or {}
         for wid, m in mapping.items():
             if wid in old and m["ws"] is None:
                 mapping[wid] = old[wid]
-    live = set(mapping)
-    need = waiting_workspaces(read_json(SESSIONS_FILE), live)
-    unread = unread_workspaces(notifications, live)
-    return summarize(mapping, need, unread)
+    need, done = attention_workspaces(queue, set(mapping))
+    return summarize(mapping, need, need | done)
 
 
 def write_state(state):
@@ -446,7 +422,7 @@ def hook():
 # daemon
 # ---------------------------------------------------------------------------
 
-RELEVANT = re.compile(r"^(notification\.(created|read|removed)|agent\.hook\.\w+)$")
+RELEVANT = re.compile(r"^(notification|agent)\.")
 
 
 class Debounce:
@@ -492,7 +468,7 @@ def events_in(buf, chunk):
             ev = json.loads(line)
         except ValueError:
             continue
-        if isinstance(ev, dict) and ev.get("type") == "event" and RELEVANT.match(str(ev.get("name"))):
+        if isinstance(ev, dict) and ev.get("type") not in ("ack", "heartbeat", "timeout") and RELEVANT.match(str(ev.get("name"))):
             hits += 1
     return hits, rest
 
@@ -552,8 +528,7 @@ def daemon():
             if proc is None:
                 try:
                     proc = subprocess.Popen(
-                        [CMUX, "events", "--category", "notification", "--category", "agent",
-                         "--reconnect", "--no-ack"],
+                        [CMUX, "events", "--category", "notification", "--category", "agent", "--no-heartbeats"],
                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
                     started, buf = time.monotonic(), b""
                     tick.event(started)  # catch up on anything missed while not listening
@@ -570,10 +545,6 @@ def daemon():
                 if not chunk:
                     code = proc.wait()
                     proc = None
-                    # --reconnect rides out cmux quitting and restarting by
-                    # itself; the CLI does exit when the socket refuses it
-                    # ("Access denied" under socketControlMode cmuxOnly). A
-                    # stream that died at once backs off.
                     backoff = 1.0 if time.monotonic() - started > 60 else min(backoff * 2, 60)
                     log(f"cmux events exited ({code}); retrying in {backoff:.0f}s")
                     previous = refresh(previous)
@@ -597,61 +568,9 @@ def daemon():
 # jump (Caps+U and the bar's bell)
 # ---------------------------------------------------------------------------
 
-def pick_notification(notifications, need):
-    """The id of the newest unread notification on a waiting workspace."""
-    best = None
-    for n in notifications if isinstance(notifications, list) else []:
-        if (isinstance(n, dict) and n.get("is_read") is False and n.get("workspace_id") in need
-                and isinstance(n.get("id"), str)):
-            if best is None or str(n.get("created_at") or "") > str(best.get("created_at") or ""):
-                best = n
-    return best["id"] if best else None
-
-
-def pick_waiting(state):
-    """(cmux window, workspace) of a waiting session, lowest OmniWM workspace
-    first, for when none of the waiting sessions has an unread notification
-    (you glanced at it but did not answer)."""
-    st = state if isinstance(state, dict) else {}
-    spots = st.get("workspaces") if isinstance(st.get("workspaces"), dict) else {}
-    need = ((st.get("need") or {}).get("workspaces") or []) if isinstance(st.get("need"), dict) else []
-    found = [(spots[w].get("ws") or 99, w, spots[w].get("window")) for w in need
-             if isinstance(w, str) and isinstance(spots.get(w), dict)
-             and isinstance(spots[w].get("window"), str)]
-    if not found:
-        return None
-    _, ws, win = min(found)
-    return win, ws
-
-
 def jump():
-    """Go to a session that is waiting for me, else to the latest unread one.
-
-    `cmux jump-to-unread` alone takes the NEWEST unread notification, which
-    is often a session that merely finished while another sits blocked on a
-    question. So a waiting session's unread notification is opened first; if
-    it has none (already read, not answered), its window and workspace are
-    selected directly. All of these focus the cmux window, and OmniWM follows
-    focus to its workspace. Any failure falls back to plain jump-to-unread.
-    """
-    def ok(*args):
-        return subprocess.run([CMUX, *args], capture_output=True, timeout=5).returncode == 0
-
     try:
-        state = read_json(STATE_FILE) or {}
-        need = set(((state.get("need") or {}).get("workspaces")) or [])
-        if need:
-            nid = pick_notification(run_json([CMUX, "--json", "list-notifications"], 3), need)
-            if nid and ok("open-notification", "--id", nid):
-                return 0
-            spot = pick_waiting(state)
-            if spot and ok("focus-window", "--window", spot[0]) \
-                    and ok("select-workspace", "--workspace", spot[1], "--window", spot[0]):
-                return 0
-    except Exception:
-        pass
-    try:
-        return 0 if ok("jump-to-unread") else 1
+        return subprocess.run([CMUX, "attention", "next", "--focus"], capture_output=True, timeout=5).returncode
     except (OSError, subprocess.SubprocessError):
         return 1
 
