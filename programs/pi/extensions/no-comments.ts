@@ -185,6 +185,7 @@ function scan(text: string, syntax: Syntax): string[] {
   let inString: string | undefined;
   let inDoc = false;
   let expectDoc = syntax.docstrings === true;
+  let pendingDoc: string[] = [];
   let header = false;
   let headerDepth = 0;
   let heredoc: { term: string; indented: boolean } | undefined;
@@ -209,6 +210,8 @@ function scan(text: string, syntax: Syntax): string[] {
     let regexFailures = 0;
     let sawCode = false;
     let docLine = inDoc;
+    let docEnd: number | undefined;
+    let bare = "";
     const closeSegment = () => {
       if (segment.trim()) segments.push(segment.trim());
       segment = "";
@@ -219,6 +222,10 @@ function scan(text: string, syntax: Syntax): string[] {
       if (s.trim()) sawCode = true;
     };
     const take = (s: string) => (inDoc ? (segment += s) : addCode(s));
+    const closeDoc = () => {
+      if (segment.trim()) pendingDoc.push(segment.trim());
+      segment = "";
+    };
     let i = 0;
     while (i < line.length) {
       if (inBlock) {
@@ -264,7 +271,8 @@ function scan(text: string, syntax: Syntax): string[] {
           if (inDoc) {
             inDoc = false;
             expectDoc = false;
-            closeSegment();
+            closeDoc();
+            docEnd = code.length;
           }
           continue;
         }
@@ -323,10 +331,17 @@ function scan(text: string, syntax: Syntax): string[] {
           inString = "`";
         } else templates[templates.length - 1] -= 1;
       }
+      bare += line[i];
       addCode(line[i]);
       i += 1;
     }
-    if (inBlock || inDoc) closeSegment();
+    if (inDoc) closeDoc();
+    if (inBlock) closeSegment();
+    if (docEnd !== undefined) {
+      const rest = code.slice(docEnd).trim();
+      if (rest === "" || rest.startsWith(";")) found.push(...pendingDoc);
+      pendingDoc = [];
+    }
     if (inString !== undefined && !syntax.multiline.includes(inString)) inString = undefined;
     if (inString === undefined) inDoc = false;
     if (syntax.docstrings && !docLine && inString === undefined && code.trim() !== "") {
@@ -335,7 +350,7 @@ function scan(text: string, syntax: Syntax): string[] {
         header = true;
         headerDepth = 0;
       }
-      if (header) headerDepth += bracketBalance(statement);
+      if (header) headerDepth += bracketBalance(bare);
       expectDoc = header && headerDepth <= 0 && statement.endsWith(":");
       if (header && headerDepth <= 0) header = false;
     }
@@ -447,6 +462,7 @@ function reason(path: string, lines: string[]): string {
     "Let names, small functions and tests say what the code does; put the why in the commit message or PR description.",
     "Leave existing comments as they are: do not delete or reword them to get past this check (a reworded comment counts as new).",
     "Lines a tool reads are allowed when the comment is only the directive (shebang, //go:build, @ts-expect-error, eslint-disable, # shellcheck disable=, # type: ignore, //nolint, licence headers).",
+    "Python docstrings count as comments: remove a new docstring the same way.",
     "If a flagged line is not a comment (for example text in a string), tell the user.",
   ].join("\n");
 }

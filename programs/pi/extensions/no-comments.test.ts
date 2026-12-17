@@ -517,3 +517,22 @@ test("the guard blocks a write that adds a docstring", () => {
 test("a string inside an open def signature is not a docstring, even after a line ending in a colon", () => {
   assert.deepEqual(added('def f(x={"k":\n    """v"""}):\n    return x\n', "a.py"), []);
 });
+
+test("brackets inside strings in a def signature do not switch docstring detection off or on", () => {
+  assert.deepEqual(added('def f(\n    sep: str = "[",\n):\n    """Doc."""\n\ndef g():\n    """Doc g."""\n', "a.py"), ['"""Doc."""', '"""Doc g."""']);
+  assert.deepEqual(added('def f(x="("):\n    """Doc."""\n', "a.py"), ['"""Doc."""']);
+  assert.deepEqual(added('def lparen(): return "("\n\ndef g(s):\n    if s.endswith(")"):\n        "a".join(s)\n', "a.py"), []);
+});
+
+test("a statement that only starts with a string is not a docstring", () => {
+  for (const src of ['"".join(x)\n', 'def f(x):\n    "%s" % x\n', 'def f():\n    """a b""".split()\n', 'async def f():\n    "x" in y\n', 'def f():\n    """a\n    b""".split()\n']) {
+    assert.deepEqual(added(src, "a.py"), [], src);
+  }
+  assert.deepEqual(added('def f():\n    """Doc."""; x = 1\n', "a.py"), ['"""Doc."""']);
+  assert.deepEqual(added('def f():\n    """Doc."""  # note\n', "a.py"), ['"""Doc."""', "# note"]);
+});
+
+test("the block message says that Python docstrings count as comments", () => {
+  const result = decide("write", { path: "/tmp/no-comments-docstring-probe.py", content: 'def f():\n    """Doc."""\n    return 1\n' }, "/tmp");
+  assert.match(String(result?.reason), /docstrings count as comments/);
+});
