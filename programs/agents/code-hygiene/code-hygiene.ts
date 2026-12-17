@@ -247,18 +247,54 @@ function scanCopies(root: string, globalDir: string, env: NodeJS.ProcessEnv, ski
   }
 }
 
-const RUST_TEST_ATTR = /^\s*#\[cfg\(test\)\]/;
+const RUST_CFG_START = /^\s*#\[cfg\(/;
+
+function cfgTerms(list: string): string[] {
+  const terms: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let k = 0; k < list.length; k++) {
+    const ch = list[k]!;
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      terms.push(list.slice(from, k).trim());
+      from = k + 1;
+    }
+  }
+  return [...terms, list.slice(from).trim()];
+}
+
+function onlyInTests(predicate: string): boolean {
+  if (predicate === "test") return true;
+  const call = /^(any|all)\(([\s\S]*)\)$/.exec(predicate);
+  if (!call) return false;
+  const terms = cfgTerms(call[2]!);
+  if (call[1] === "all") return terms.some(onlyInTests);
+  return terms.includes("test") && terms.every((t) => t === "test" || /^feature\s*=\s*"[^"]*"$/.test(t));
+}
+
+function rustTestAttr(line: string): boolean {
+  const start = RUST_CFG_START.exec(line);
+  if (!start) return false;
+  let depth = 1;
+  for (let k = start[0].length; k < line.length; k++) {
+    if (line[k] === "(") depth++;
+    else if (line[k] === ")" && --depth === 0) return onlyInTests(line.slice(start[0].length, k).trim());
+  }
+  return false;
+}
 const RUST_RAW_STRING = /r(#*)"/y;
 const RUST_CHAR = /'(?:\\(?:x[0-9a-fA-F]{2}|.)|[^\\'])'/uy;
 
-function rustItemEnd(lines: string[], from: number, firstCol: number): number | undefined {
+function rustItemEnd(lines: string[], from: number): number | undefined {
   let depth = 0;
   let inString = false;
   let rawHashes: string | undefined;
   let comments = 0;
   for (let j = from; j < lines.length; j++) {
     const line = lines[j]!;
-    for (let k = j === from ? firstCol : 0; k < line.length; k++) {
+    for (let k = 0; k < line.length; k++) {
       const ch = line[k]!;
       if (inString) {
         if (rawHashes === undefined && ch === "\\") k++;
@@ -302,9 +338,8 @@ function rustItemEnd(lines: string[], from: number, firstCol: number): number | 
 export function rustTestRegions(lines: string[]): [number, number][] {
   const regions: [number, number][] = [];
   for (let i = 0; i < lines.length; i++) {
-    const attr = RUST_TEST_ATTR.exec(lines[i]!);
-    if (!attr) continue;
-    const end = rustItemEnd(lines, i, attr[0].length);
+    if (!rustTestAttr(lines[i]!)) continue;
+    const end = rustItemEnd(lines, i);
     if (end === undefined) break;
     regions.push([i + 1, end + 1]);
     i = end;

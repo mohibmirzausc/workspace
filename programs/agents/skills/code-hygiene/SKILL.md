@@ -91,7 +91,7 @@ workspace PR):
 
 - jscpd finds exact and renamed copies, not code that does the same thing in a different way.
 - The global copy check covers TypeScript, JavaScript (also TSX and JSX), Python, Go, shell, Nix, Rust, Java, Kotlin
-  and Elixir. In Rust, an item under `#[cfg(test)]` counts as test code: a copy between two test modules is not
+  and Elixir. In Rust, an item under `#[cfg(test)]` (also `all(test, …)` and `any(test, feature = "…")`) counts as test code: a copy between two test modules is not
   reported, but a copy from test code into normal code is.
 - Plain jscpd output ends with advertising lines; ignore them. `code-hygiene` hides them.
 - code-hygiene skips tests, fixtures, `.worktrees/` and git-ignored files, but not other dot folders. A repo that

@@ -821,6 +821,16 @@ ${body.replace(/^/gm, "    ")}
     }
   });
 
+  it("counts items whose cfg holds only in tests, and test features, as test code", () => {
+    const region = (attr: string) => rustTestRegions([attr, "mod tests {", "    fn t() {}", "}", "pub fn real() {}"]);
+    for (const attr of ["#[cfg(test)]", '#[cfg(any(test, feature = "testing"))]', '#[cfg(any(feature = "a", test, feature = "b"))]', "#[cfg(all(test, unix))]", "#[cfg(all(unix, any(test, feature = \"x\")))]", "  #[cfg( any( test , feature = \"testing\" ) )]", "#[cfg(test)] #[allow(dead_code)]"]) {
+      assert.deepEqual(region(attr), [[1, 4]], attr);
+    }
+    for (const attr of ["#[cfg(not(test))]", "#[cfg(any(unix, test))]", "#[cfg(any(not(test), feature = \"x\"))]", '#[cfg(feature = "test")]', "#[cfg(all(not(test), unix))]", "#[cfg(any(unix, all(test, x)))]", "#[cfg(testing)]", "#[cfg(test", '#[cfg(any(feature = "x"))]']) {
+      assert.deepEqual(region(attr), [], attr);
+    }
+  });
+
   it("scans a file full of #[cfg(test)] lines in linear time", () => {
     const lines = [...Array(30000).fill("#[cfg(test)]"), ...rs("top_words").split("\n")];
     const start = Date.now();
