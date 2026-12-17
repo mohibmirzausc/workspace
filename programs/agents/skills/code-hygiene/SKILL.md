@@ -54,7 +54,7 @@ Plain `jscpd` still works for a quick look: `jscpd --silent --min-tokens 30 --ma
 
 `note: smell: <file>:<start>-<end> [<check>] <message>` marks code that is hard to read: high complexity, deep
 nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` (a renamed copy; the note ends with
-`= <file>:<lines>` of the other copy).
+`= <file>:<lines>` of the other copy). Some of these are hidden by default (see below).
 
 - With `--staged` or `--base`, the smells are on your new lines. Simplify them when that is cheap: split the
   function, return early, name the condition, reuse the other copy. Mention any shown smell you leave in your report.

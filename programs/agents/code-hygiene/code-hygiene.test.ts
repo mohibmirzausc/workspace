@@ -1219,6 +1219,18 @@ describe("qlty smells", () => {
     assert.equal(JSON.parse(r.stdout).smells, 8);
   });
 
+  it("hides the weaker smells in --base too, counting only those on added lines", () => {
+    const result = (ruleId: string, text: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
+    const sarif = JSON.stringify({ runs: [{ results: [result("function-complexity", "Function with high complexity (count = 24): route", 1, 20), result("nested-control-flow", "Deeply nested control flow (level = 5)", 7, 15), result("function-complexity", "Function with high complexity (count = 30): other", 21, 25)] }] });
+    const dir = repo({ "src/n.ts": "export const a = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/n.ts": deep("route") });
+    git(dir, "commit", "-qam", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) }) });
+    assert.deepEqual(r.details!.smells.map((x) => x.message), ["Function with high complexity (count = 30): other"]);
+    assert.ok(r.notes.some((n) => n.startsWith("qlty smells: 2 weaker smells hidden ")), r.notes.join("\n"));
+  });
+
   it("ignores a smell for a file it did not give qlty, without crashing", () => {
     const sarif = JSON.stringify({ runs: [{ results: [{ ruleId: "qlty:file-complexity", message: { text: "High total complexity (count = 60)" }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/gone.ts" }, region: { startLine: 1, endLine: 9 } } }] }] }] });
     const dir = repo({ "src/old.ts": "export const old = 1;\n" });
