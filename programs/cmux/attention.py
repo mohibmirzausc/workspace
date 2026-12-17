@@ -181,11 +181,6 @@ def _state(snap):
 
 
 def window_titles(snap):
-    """[(window id, [workspace ids], [titles the window can carry])].
-
-    cmux 2.0 titles a window "<Space> — <selected workspace>"; the bare
-    workspace name is also tried, for a window whose Space adds nothing.
-    """
     snap = snap if isinstance(snap, dict) else {}
     st = _state(snap)
     by_key = {w["extra"]["key"]: w for w in _dicts(snap.get("workspaces"))
@@ -213,8 +208,6 @@ def window_titles(snap):
 
 
 def _omniwm_window(titles, by_title):
-    """The one OmniWM window carrying the first title that matches any, or
-    None; an ambiguous title stops the search instead of guessing."""
     for title in titles:
         match, ow, _, _ = inventory.match_title(title, by_title)
         if match != "none":
@@ -228,13 +221,6 @@ def _unplaced_ids(snap):
 
 
 def map_workspaces(snap, ow_windows, ow_workspaces, cg):
-    """{cmux workspace id: {"window", "ow", "ws", "key", "label"}}.
-
-    Every cmux workspace is where its window is. "ow"/"ws" are None when the
-    window cannot be placed: no title, the title join is ambiguous or finds
-    nothing, or inventory.py is not installed. A workspace in no open window
-    is listed with everything None, so a session waiting there still counts.
-    """
     labels = workspace_labels(ow_workspaces)
     by_title = inventory.cmux_by_title(_dicts(ow_windows), cg if isinstance(cg, dict) else {}) if inventory else {}
     out = {}
@@ -252,9 +238,6 @@ ACT_KINDS = {"requested", "blocked"}
 
 
 def attention_workspaces(queue, live):
-    """(need, done): workspace ids from `cmux attention list`. need: the
-    person must act (a request, a blocked agent or program); done: the rest
-    (a finished turn nobody viewed, an unread notification)."""
     entries = _dicts(queue.get("queue", queue) if isinstance(queue, dict) else queue)
     need, done = set(), set()
     for e in entries:
@@ -586,9 +569,6 @@ def daemon():
 # ---------------------------------------------------------------------------
 
 def jump():
-    """Go to what needs me most: cmux 2.0's own attention order (blocked
-    agents and requests first, then errors, finished turns, other unread).
-    Focusing it brings its window forward, and OmniWM follows focus."""
     try:
         return subprocess.run([CMUX, "attention", "next", "--focus"], capture_output=True, timeout=5).returncode
     except (OSError, subprocess.SubprocessError):
