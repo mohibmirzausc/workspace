@@ -1010,7 +1010,7 @@ describe("qlty smells", () => {
       for (const [check, [limit, body]] of Object.entries(checks)) {
         for (const v of [limit - 1, limit]) {
           const params = check === "function-parameters" ? ["a", ...range(v - 1).map((k) => `p${k}`)] : ["a"];
-          files[`src/${name}/${check.replaceAll("-", "_")}_${v}.${l.ext}`] = l.head + l.fn(`probe_${v}`, params, body(l, v));
+          files[`src/${name}/${check.replaceAll("-", "_")}_${v}.${l.ext}`] = l.head + l.fn(`probe_${check.replaceAll("-", "_")}_${v}`, params, body(l, v));
         }
       }
     }
@@ -1021,14 +1021,15 @@ describe("qlty smells", () => {
       const id = check!.replaceAll("_", "-");
       return fired.has(`${file} ${id}`) !== (Number(v) === checks[id]![0]);
     });
-    assert.deepEqual(wrong, [], [...fired].join("\n"));
+    assert.deepEqual(wrong, [], [...fired, ...r.notes].join("\n"));
   });
 
   it("counts each TypeScript compound assignment as complexity, as qlty 0.681 does", needsQlty, () => {
-    const lines = (line: string) => [...Array(20).keys()].map((k) => `  ${line.replace("K", String(k))}\n`).join("");
-    const files = { "src/aug.ts": `export function aug(a: number): number {\n  let r = a;\n${lines("r += K;")}  return r;\n}\n`, "src/plain.ts": `export function plain(a: number): number {\n  let r = a;\n${lines("r = r + K;")}  return r;\n}\n` };
+    const lines = (line: string, n: number) => [...Array(n).keys()].map((k) => `  ${line.replace("K", String(k))}\n`).join("");
+    const fn = (name: string, line: string, n: number) => `export function ${name}(a: number): number {\n  let r = a;\n${lines(line, n)}  return r;\n}\n`;
+    const files = { "src/aug17.ts": fn("aug17", "r += K;", 17), "src/aug18.ts": fn("aug18", "r += K;", 18), "src/plain.ts": fn("plain", "r = r + K;", 30) };
     const ids = runHygiene({ cwd: repo(files), env: withQlty() }).details!.smells.filter((x) => x.id === "function-complexity").map((x) => x.file);
-    assert.deepEqual(ids, ["src/aug.ts"]);
+    assert.deepEqual(ids, ["src/aug18.ts"]);
   });
 
   it("smells never fail the check", needsQlty, () => {
