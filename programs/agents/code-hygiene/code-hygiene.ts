@@ -7,7 +7,7 @@ export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
 export type Finding = { layer: "global" | "repo" | "duplicates"; id: string; file: string; line: number; endLine?: number; other?: Place; message: string };
 export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; smells?: number };
-export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string };
+export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean };
 
 type Ranges = Map<string, [number, number][]>;
 type Clone = { firstFile: { name: string; start: number; end: number }; secondFile: { name: string; start: number; end: number } };
@@ -19,6 +19,7 @@ const OPT_OUT_KEYS = new Set(["disable", "base", "ignore"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const COPY_NOTES_MAX = 50;
 const SMELL_NOTES_MAX = 50;
+const OPTIONAL_SMELLS = new Set(["return-statements", "file-complexity"]);
 const SMELL_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".py", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
 const SMELL_FILE_MAX = 1024 * 1024;
 const SMELL_TOTAL_MAX = 256 * 1024 * 1024;
@@ -484,7 +485,7 @@ function keepSmell(x: Smell, ranges: Ranges | undefined, root: string): boolean 
   return x.id === "file-complexity" ? covers(ranges, x.file, 1, lineCount(join(root, x.file))) : touches(ranges, x.file, x.start, x.end);
 }
 
-function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopyScan, env: NodeJS.ProcessEnv, notes: string[]): number | undefined {
+function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopyScan, env: NodeJS.ProcessEnv, notes: string[], allSmells: boolean): number | undefined {
   const notChecked = (why: string) => {
     notes.push(`qlty smells not checked: ${why}`);
     return undefined;
@@ -508,9 +509,12 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   if (typeof result === "string") return notChecked(result);
   const given = new Set(files);
   const inTest = rustTests(root);
-  const kept = result
-    .filter((x) => given.has(x.file) && !inTest(x.file, x.start, x.end) && keepSmell(x, ranges, root))
+  const relevant = result.filter((x) => given.has(x.file) && !inTest(x.file, x.start, x.end) && keepSmell(x, ranges, root));
+  const hidden = allSmells ? 0 : relevant.filter((x) => OPTIONAL_SMELLS.has(x.id)).length;
+  const kept = relevant
+    .filter((x) => allSmells || !OPTIONAL_SMELLS.has(x.id))
     .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
+  if (hidden) notes.push(`qlty smells: ${hidden} return-statements/file-complexity smells hidden; --all-smells shows them`);
   if (!kept.length) return 0;
   if (!ranges) {
     const byRule = new Map<string, number>();
@@ -584,7 +588,7 @@ export function runHygiene(opts: Options): Report {
       scan = scanCopies(root, globalDir, env, skipGlobs);
       findings.push(...duplicates(scan, root, mode, ranges, notes, base));
     }
-    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes);
+    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes, opts.allSmells ?? false);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
@@ -655,11 +659,12 @@ function record(argv: string[], usage: string): number {
 }
 
 function main(argv: string[]): number {
-  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--json]   (--base defaults to base in .code-hygiene.json, else origin/main)\n       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)";
+  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--all-smells] [--json]   (--base defaults to base in .code-hygiene.json, else origin/main)\n       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)";
   if (argv[0] === "record") return record(argv.slice(1), usage);
   let mode: Mode = "full";
   let base: string | undefined;
   let json = false;
+  let allSmells = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--staged") mode = "staged";
@@ -671,6 +676,7 @@ function main(argv: string[]): number {
         i++;
       }
     } else if (a === "--json") json = true;
+    else if (a === "--all-smells") allSmells = true;
     else if (a === "-h" || a === "--help") {
       console.log(usage);
       return 0;
@@ -681,7 +687,7 @@ function main(argv: string[]): number {
   }
   let r: Report;
   try {
-    r = runHygiene({ cwd: process.cwd(), mode, base });
+    r = runHygiene({ cwd: process.cwd(), mode, base, allSmells });
   } catch (e) {
     r = { findings: [], errors: [`code-hygiene crashed: ${(e as Error).stack ?? String(e)}`], notes: [] };
   }

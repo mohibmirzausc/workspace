@@ -1102,10 +1102,27 @@ describe("qlty smells", () => {
     write(dir, { "src/old.ts": big.replace('"="', '"=="'), "src/new.ts": big.replaceAll("one", "uno").replaceAll("two", "dos") });
     git(dir, "add", "-A");
     git(dir, "commit", "-q", "-m", "topic");
-    const notes = smells(runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty() }));
+    const notes = smells(runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty(), allSmells: true }));
     assert.ok(notes.some((n) => /^smell: src\/new\.ts:\S+ \[file-complexity\]/.test(n)), notes.join("\n"));
     assert.ok(!notes.some((n) => /^smell: src\/old\.ts:\S+ \[file-complexity\]/.test(n)), notes.join("\n"));
     assert.ok(notes.some((n) => /^smell: src\/old\.ts:\S+ \[function-complexity\]/.test(n)), notes.join("\n"));
+  });
+
+  it("hides return-statements and file-complexity unless asked, and says how many it hid", () => {
+    const result = (ruleId: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text: ruleId }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
+    const sarif = JSON.stringify({ runs: [{ results: [result("return-statements", 1, 20), result("file-complexity", 1, 25), result("function-complexity", 1, 20)] }] });
+    const dir = repo({ "src/n.ts": deep("route") });
+    const env = withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) });
+    const quiet = runHygiene({ cwd: dir, env });
+    assert.deepEqual(smells(quiet).map((n) => n.match(/\[(.*?)\]/)![1]), ["function-complexity"]);
+    assert.equal(quiet.smells, 1);
+    assert.ok(quiet.notes.some((n) => n.includes("2 return-statements/file-complexity smells hidden; --all-smells shows them")), quiet.notes.join("\n"));
+    const all = runHygiene({ cwd: dir, env, allSmells: true });
+    assert.deepEqual(smells(all).map((n) => n.match(/\[(.*?)\]/)![1]).sort(), ["file-complexity", "function-complexity", "return-statements"]);
+    assert.ok(!all.notes.some((n) => n.includes("hidden")), all.notes.join("\n"));
+    const r = cliWith({ CODE_HYGIENE_QLTY: env.CODE_HYGIENE_QLTY }, dir, "--all-smells", "--json");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).smells, 3);
   });
 
   it("ignores a smell for a file it did not give qlty, without crashing", () => {
