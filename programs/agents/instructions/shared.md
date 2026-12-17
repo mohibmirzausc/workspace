@@ -6,11 +6,12 @@ I run each session in its own cmux window and find them by name, so an
 accurate name is how I navigate. cmux's automatic name is taken from early
 terminal output and is often noise (a warning banner, half a sentence).
 
-When `$CMUX_WORKSPACE_ID` is set, rename this session's workspace as soon as
-the task is clear, usually right after my first real request:
+When `$CMUX_TUI_TERMINAL_ID` is set (you run in a cmux 2.0 terminal), rename
+this session's workspace as soon as the task is clear, usually right after my
+first real request:
 
 ```bash
-cmux workspace-action --action rename --title "<task>"
+cmux workspace current rename "<task>"
 ```
 
 - **16 characters at most.** The name shows on the sketchybar workspace bar,
@@ -25,8 +26,10 @@ cmux workspace-action --action rename --title "<task>"
 - Do it silently. It is housekeeping, not something to report.
 - Skip it if you are a subagent or fork. Subagents inherit the parent's
   environment, so the command would rename the parent's workspace.
-- Never pass `--workspace`. With no flag, cmux targets `$CMUX_WORKSPACE_ID`,
-  which is this session's workspace even while I am focused on another window.
+- Use `current`, never an id, a name or `focused`. Inside a cmux terminal,
+  `current` is this session's own workspace, even while I am focused on
+  another window. Outside one (`$CMUX_TUI_TERMINAL_ID` unset), `current` is
+  whatever I am looking at, so don't rename at all.
 
 ## Search with ripgrep, not grep
 
