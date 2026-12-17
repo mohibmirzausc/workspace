@@ -985,8 +985,10 @@ describe("qlty smells", () => {
     const r = runHygiene({ cwd: repo({ "src/a.ts": deep("route") }), env: withQlty() });
     assert.deepEqual(r.findings, []);
     assert.ok(smells(r).includes("smell: src/a.ts:1-25 [function-complexity] Function with high complexity (count = 35): route"), smells(r).join("\n"));
-    assert.ok(smells(r).some((n) => n.startsWith("smell: src/a.ts:7-15 [nested-control-flow]")), smells(r).join("\n"));
-    assert.match(r.notes.join("\n"), /^qlty smells: 2 in 1 file \(function-complexity 1, nested-control-flow 1\)$/m);
+    assert.match(r.notes.join("\n"), /^qlty smells: 1 in 1 file \(function-complexity 1\)$/m);
+    assert.match(r.notes.join("\n"), /^qlty smells: 1 weaker smell hidden /m);
+    const all = runHygiene({ cwd: repo({ "src/a.ts": deep("route") }), env: withQlty(), allSmells: true });
+    assert.ok(smells(all).some((n) => n.startsWith("smell: src/a.ts:7-15 [nested-control-flow]")), smells(all).join("\n"));
   });
 
   it("fires at qlty's documented limits and not one below, in Go, Python and Rust", needsQlty, () => {
@@ -1028,7 +1030,7 @@ describe("qlty smells", () => {
     const lines = (line: string, n: number) => [...Array(n).keys()].map((k) => `  ${line.replace("K", String(k))}\n`).join("");
     const fn = (name: string, line: string, n: number) => `export function ${name}(a: number): number {\n  let r = a;\n${lines(line, n)}  return r;\n}\n`;
     const files = { "src/aug17.ts": fn("aug17", "r += K;", 17), "src/aug18.ts": fn("aug18", "r += K;", 18), "src/plain.ts": fn("plain", "r = r + K;", 30) };
-    const ids = runHygiene({ cwd: repo(files), env: withQlty() }).details!.smells.filter((x) => x.id === "function-complexity").map((x) => x.file);
+    const ids = runHygiene({ cwd: repo(files), env: withQlty(), allSmells: true }).details!.smells.filter((x) => x.id === "function-complexity").map((x) => x.file);
     assert.deepEqual(ids, ["src/aug18.ts"]);
   });
 
@@ -1190,21 +1192,43 @@ describe("qlty smells", () => {
     assert.ok(notes.some((n) => /^smell: src\/old\.ts:\S+ \[function-complexity\]/.test(n)), notes.join("\n"));
   });
 
-  it("hides return-statements and file-complexity unless asked, and says how many it hid", () => {
-    const result = (ruleId: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text: ruleId }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
-    const sarif = JSON.stringify({ runs: [{ results: [result("return-statements", 1, 20), result("file-complexity", 1, 25), result("function-complexity", 1, 20)] }] });
+  it("hides nesting, returns, file complexity and function complexity under 25 unless asked, and says how many it hid", () => {
+    const result = (ruleId: string, text: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
+    const results = [
+      result("return-statements", "Function with many returns (count = 7): route", 1, 20),
+      result("file-complexity", "High total complexity (count = 60)", 1, 25),
+      result("nested-control-flow", "Deeply nested control flow (level = 5)", 7, 15),
+      result("function-complexity", "Function with high complexity (count = 24): route", 1, 20),
+      result("function-complexity", "Function with high complexity (count = 25): other", 21, 25),
+      result("boolean-logic", "Complex binary expression", 3, 3),
+      result("function-parameters", "Function with many parameters (count = 8): wide", 4, 4),
+      result("function-complexity", "Function with high complexity: unscored", 22, 23),
+    ];
+    const sarif = JSON.stringify({ runs: [{ results }] });
     const dir = repo({ "src/n.ts": deep("route") });
     const env = withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) });
     const quiet = runHygiene({ cwd: dir, env });
-    assert.deepEqual(smells(quiet).map((n) => n.match(/\[(.*?)\]/)![1]), ["function-complexity"]);
-    assert.equal(quiet.smells, 1);
-    assert.ok(quiet.notes.some((n) => n.includes("2 return-statements/file-complexity smells hidden (rarely worth acting on; --all-smells shows them)")), quiet.notes.join("\n"));
+    assert.deepEqual(new Set(quiet.details!.smells.map((x) => x.message)), new Set(["Function with high complexity (count = 25): other", "Complex binary expression", "Function with many parameters (count = 8): wide", "Function with high complexity: unscored"]));
+    assert.equal(quiet.smells, 4);
+    assert.ok(quiet.notes.includes("qlty smells: 4 weaker smells hidden (nesting, many returns, file complexity, function complexity under 25; rarely worth acting on; --all-smells shows them)"), quiet.notes.join("\n"));
     const all = runHygiene({ cwd: dir, env, allSmells: true });
-    assert.deepEqual(smells(all).map((n) => n.match(/\[(.*?)\]/)![1]).sort(), ["file-complexity", "function-complexity", "return-statements"]);
+    assert.equal(all.smells, 8);
     assert.ok(!all.notes.some((n) => n.includes("hidden")), all.notes.join("\n"));
     const r = cliWith({ CODE_HYGIENE_QLTY: env.CODE_HYGIENE_QLTY }, dir, "--all-smells", "--json");
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(JSON.parse(r.stdout).smells, 3);
+    assert.equal(JSON.parse(r.stdout).smells, 8);
+  });
+
+  it("hides the weaker smells in --base too, counting only those on added lines", () => {
+    const result = (ruleId: string, text: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
+    const sarif = JSON.stringify({ runs: [{ results: [result("function-complexity", "Function with high complexity (count = 24): route", 1, 20), result("nested-control-flow", "Deeply nested control flow (level = 5)", 7, 15), result("function-complexity", "Function with high complexity (count = 30): other", 21, 25)] }] });
+    const dir = repo({ "src/n.ts": "export const a = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/n.ts": deep("route") });
+    git(dir, "commit", "-qam", "topic");
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main", env: withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) }) });
+    assert.deepEqual(r.details!.smells.map((x) => x.message), ["Function with high complexity (count = 30): other"]);
+    assert.ok(r.notes.some((n) => n.startsWith("qlty smells: 2 weaker smells hidden ")), r.notes.join("\n"));
   });
 
   it("ignores a smell for a file it did not give qlty, without crashing", () => {
@@ -1271,7 +1295,7 @@ describe("qlty smells", () => {
   it("full mode lists the largest smells first", () => {
     const result = (ruleId: string, start: number, end: number) => ({ ruleId: `qlty:${ruleId}`, message: { text: ruleId }, locations: [{ physicalLocation: { artifactLocation: { uri: "src/n.ts" }, region: { startLine: start, endLine: end } } }] });
     const sarif = JSON.stringify({ runs: [{ results: [result("boolean-logic", 2, 2), result("function-complexity", 1, 20), result("nested-control-flow", 3, 8)] }] });
-    const r = runHygiene({ cwd: repo({ "src/n.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) }) });
+    const r = runHygiene({ cwd: repo({ "src/n.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: fakeQlty(`printf '%s' '${sarif}'; exit 0`) }), allSmells: true });
     assert.deepEqual(smells(r).map((n) => n.match(/\[(.*?)\]/)![1]), ["function-complexity", "nested-control-flow", "boolean-logic"]);
   });
 
@@ -1285,7 +1309,7 @@ describe("qlty smells", () => {
   it("the run log counts smells", needsQlty, () => {
     const log = scratchLog();
     cliWith({ CODE_HYGIENE_LOG: log, CODE_HYGIENE_QLTY: QLTY }, repo({ "src/a.ts": deep("route") }));
-    assert.equal(logLines(log)[0].smells, 2);
+    assert.equal(logLines(log)[0].smells, 1);
   });
 
   it("the run log has smells null when qlty did not run", () => {
@@ -1298,6 +1322,6 @@ describe("qlty smells", () => {
 
   it("--json has the smells count", needsQlty, () => {
     const out = cliWith({ CODE_HYGIENE_QLTY: QLTY }, repo({ "src/a.ts": deep("route") }), "--json");
-    assert.equal(JSON.parse(out.stdout).smells, 2);
+    assert.equal(JSON.parse(out.stdout).smells, 1);
   });
 });

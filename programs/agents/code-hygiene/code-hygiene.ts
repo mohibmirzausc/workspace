@@ -22,7 +22,9 @@ const OPT_OUT_KEYS = new Set(["disable", "base", "ignore"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const FULL_NOTES_MAX = 10;
 const CHANGE_SMELL_NOTES_MAX = 50;
-const OPTIONAL_SMELLS = new Set(["return-statements", "file-complexity"]);
+const OPTIONAL_SMELLS = new Set(["return-statements", "file-complexity", "nested-control-flow"]);
+const SHOWN_COMPLEXITY_MIN = 25;
+const weaker = (x: Smell) => OPTIONAL_SMELLS.has(x.id) || (x.id === "function-complexity" && Number(/count = (\d+)/.exec(x.message)?.[1] ?? SHOWN_COMPLEXITY_MIN) < SHOWN_COMPLEXITY_MIN);
 const SMELL_EXTS = new Set([".ts", ".mts", ".cts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".py", ".rs", ".java", ".kt", ".rb", ".php", ".swift", ".scala", ".cs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"]);
 const SMELL_FILE_MAX = 1024 * 1024;
 const SMELL_TOTAL_MAX = 256 * 1024 * 1024;
@@ -522,11 +524,11 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
   const given = new Set(files);
   const inTest = rustTests(root);
   const relevant = result.filter((x) => given.has(x.file) && !inTest(x.file, x.start, x.end) && keepSmell(x, ranges, root));
-  const hidden = allSmells ? 0 : relevant.filter((x) => OPTIONAL_SMELLS.has(x.id)).length;
+  const hidden = allSmells ? 0 : relevant.filter(weaker).length;
   const kept = relevant
-    .filter((x) => allSmells || !OPTIONAL_SMELLS.has(x.id))
+    .filter((x) => allSmells || !weaker(x))
     .sort((a, b) => a.file.localeCompare(b.file) || a.start - b.start || a.id.localeCompare(b.id));
-  const noteHidden = () => hidden && notes.push(`qlty smells: ${counted(hidden, "return-statements/file-complexity smell", "return-statements/file-complexity smells")} hidden (rarely worth acting on; --all-smells shows them)`);
+  const noteHidden = () => hidden && notes.push(`qlty smells: ${counted(hidden, "weaker smell", "weaker smells")} hidden (nesting, many returns, file complexity, function complexity under ${SHOWN_COMPLEXITY_MIN}; rarely worth acting on; --all-smells shows them)`);
   if (!kept.length) {
     noteHidden();
     return 0;
