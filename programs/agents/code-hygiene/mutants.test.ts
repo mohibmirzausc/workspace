@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -313,6 +313,15 @@ describe("code-hygiene --mutants", () => {
     assert.deepEqual(JSON.parse(readFileSync(seen, "utf8")).config.mutate, ["app/[[]id[]]/page.ts:2-2"]);
   });
 
+  it("keeps a file name with braces and a comma from matching other files", () => {
+    const dir = repo({ "src/{x,y}.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/{x,y}.ts": CHANGED_SRC });
+    git(dir, "add", "-A");
+    const { bin, seen } = fakeStryker(strykerJson(dir, [], { "src/{x,y}.ts": CHANGED_SRC }));
+    cliWith({ CODE_HYGIENE_STRYKER: bin }, dir, "--mutants", "--staged");
+    assert.deepEqual(JSON.parse(readFileSync(seen, "utf8")).config.mutate, ["src/[{]x?y[}].ts:2-2"]);
+  });
+
   it("says so when rules skipped every mutant, instead of saying all were caught", () => {
     const dir = changedRepo();
     const r = cliWith({ CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [{ file: "src/a.ts", line: 2, mutator: "StringLiteral", status: "Ignored", reason: "message-text: x" }], { "src/a.ts": CHANGED_SRC })).bin }, dir, "--mutants", "--staged");
@@ -459,10 +468,9 @@ describe("code-hygiene --mutants", () => {
     const busy = cliWith({ CODE_HYGIENE_STRYKER: bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
     assert.ok(notes(busy.stdout).includes(`mutants not checked: another mutation run is going (pid ${live}, lock ${join(state, "mutants.lock")}); run it again when it ends`), busy.stdout);
     assert.ok(!existsSync(seen));
-    const old = new Date(Date.now() - 3 * 3600_000);
-    utimesSync(join(state, "mutants.lock"), old, old);
+    writeFileSync(join(state, "mutants.lock"), `${live} ${Date.now() - 1000}`);
     const aged = cliWith({ CODE_HYGIENE_STRYKER: bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
-    assert.ok(existsSync(seen), `a lock older than the time limit is taken over: ${aged.stdout}`);
+    assert.ok(existsSync(seen), `a lock past its own expiry time is taken over: ${aged.stdout}`);
     process.kill(Number(live));
     writeFileSync(join(state, "mutants.lock"), "999999");
     const free = cliWith({ CODE_HYGIENE_STRYKER: bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
@@ -536,7 +544,7 @@ describe("code-hygiene answer", () => {
     assert.equal(r.status, 0, r.stderr + r.stdout);
     const calls = fake.calls();
     assert.equal(calls.length, 1);
-    assert.deepEqual((calls[0]!.config as { mutate: string[] }).mutate, ["src/a.ts:2-2"]);
+    assert.deepEqual((calls[0]!.config as { mutate: string[] }).mutate, ["src/a.ts:1-1", "src/a.ts:2-2"]);
     assert.match(r.stdout, /checked: the tests pass on the current code twice, and Stryker caught the mutant \(Killed\) on src\/a\.ts:2/);
     const [line] = logLines(r.log);
     assert.deepEqual(line.checked, { line: 2, status: "Killed", testRuns: 2 });
@@ -565,6 +573,27 @@ describe("code-hygiene answer", () => {
     const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.deepEqual((fake.calls()[0]!.config as { mutate: string[] }).mutate, ["src/a.ts:2-4"]);
+  });
+
+  it("checks the block it showed, not another block whose first line is the same", () => {
+    const fn = (name: string, a: number, b: number) => `export function ${name}(x: number) {\n  if (x) {\n    return ${a};\n  } else {\n    return ${b};\n  }\n}\n`;
+    const before = fn("f", 1, 2) + fn("g", 3, 4);
+    const dir = repo({ "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/a.ts": before });
+    git(dir, "add", "-A");
+    const elseBlock = (line: number, status: string) => ({ file: "src/a.ts", line, col: 10, endLine: line + 2, endCol: 4, mutator: "BlockStatement", replacement: "{}", status });
+    const state = scratch("mutants-state-");
+    const run = cliWith({ CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Survived")], { "src/a.ts": before })).bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
+    const id = /mutant (m[0-9a-f]{7}): src\/a\.ts:11/.exec(run.stdout)![1]!;
+    const after = `${"// x\n".repeat(7)}${before}`;
+    write(dir, { "src/a.ts": after });
+    const fake = fakeStryker(strykerJson(dir, [elseBlock(11, "Killed"), elseBlock(18, "Survived")], { "src/a.ts": after }));
+    const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /the mutant still survives/);
+    const config = fake.calls()[0]!.config as { mutate: string[]; mutator: { excludedMutations: string[] } };
+    assert.deepEqual(config.mutate, ["src/a.ts:11-13", "src/a.ts:18-20"]);
+    assert.ok(config.mutator.excludedMutations.includes("StringLiteral") && !config.mutator.excludedMutations.includes("BlockStatement"));
   });
 
   it("checks the same copy of a mutant that appears twice on one line", () => {
