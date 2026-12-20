@@ -6,6 +6,14 @@ const LENSES = {
 };
 const CHILD_LIMIT = 64;
 const HIGH = new Set(["critical", "major"]);
+const COUNTED = { major: HIGH, minor: new Set(["critical", "major", "minor"]) };
+const SEVERITY_RULE = [
+  "Severity rule for this run (it replaces the severity guidance in your instructions):",
+  "- critical: data is lost or corrupted, a security hole, or the change fails at its main purpose.",
+  "- major: any wrong behaviour that the change adds or makes more likely and that can happen in real use, even if it is rare or easy to fix. Rate by what goes wrong, not by how likely it is or whether it should block the merge.",
+  "- minor: no wrong behaviour, but a weak or missing test, unclear docs, names or messages, or a risk for later changes.",
+  "- nit: taste or style.",
+].join("\n");
 const SEVERITIES = new Set(["critical", "major", "minor", "nit"]);
 const maxMissingInARow = args.maxMissingInARow ?? 3;
 const reviewFolder = args.reviewFolder;
@@ -25,6 +33,8 @@ const reviewers = askedReviewers.map((r) => ({
   quietRoundsToStop: r.quietRoundsToStop ?? args.quietRoundsToStop,
   maxRounds: r.maxRounds ?? args.maxRounds,
   model: r.model ?? args.model,
+  countFrom: r.countFrom ?? args.countFrom ?? "major",
+  severityRule: r.severityRule ?? args.severityRule ?? false,
 }));
 
 const MODEL = /^[a-z0-9_-]+\/[A-Za-z0-9._-]+(?:[/:][A-Za-z0-9._-]+)*$/;
@@ -69,6 +79,17 @@ function checkReviewFolder() {
   if (!isCopy) throw new Error(`args.reviewFolder must be the absolute path make-review-copy.sh printed (…/saturation-review.XXXXXX, outside ~/src and ~/.pi); got ${JSON.stringify(reviewFolder)}`);
 }
 
+function checkReviewer(r) {
+  if (typeof r.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(r.name)) throw new Error("every reviewer needs a name made of letters, digits, - or _");
+  if (typeof r.model !== "string" || !MODEL.test(r.model)) throw new Error(`reviewer ${r.name}: model must be provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-haiku-5-5"`);
+  checkModel(r.model, `reviewer ${r.name}`);
+  if (!Object.hasOwn(COUNTED, r.countFrom)) throw new Error(`reviewer ${r.name}: countFrom must be "major" or "minor"`);
+  if (typeof r.severityRule !== "boolean") throw new Error(`reviewer ${r.name}: severityRule must be true or false`);
+  if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
+  if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
+  if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
+}
+
 function checkArgs() {
   checkReviewFolder();
   if (typeof readToken !== "string" || !/^[0-9a-f]{16}$/.test(readToken)) {
@@ -89,14 +110,9 @@ function checkArgs() {
     throw new Error('args.model is required: the reviewers\' model as provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-sonnet-5-5" (`pi --list-models` lists them; SKILL.md says how to choose)');
   }
   if (runModel) checkModel(args.model, "args.model");
-  for (const r of reviewers) {
-    if (typeof r.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(r.name)) throw new Error("every reviewer needs a name made of letters, digits, - or _");
-    if (typeof r.model !== "string" || !MODEL.test(r.model)) throw new Error(`reviewer ${r.name}: model must be provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-haiku-5-5"`);
-    checkModel(r.model, `reviewer ${r.name}`);
-    if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
-    if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
-    if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
-  }
+  if (args.countFrom !== undefined && !Object.hasOwn(COUNTED, args.countFrom)) throw new Error('args.countFrom must be "major" or "minor": the lowest severity that makes a round not quiet');
+  if (args.severityRule !== undefined && typeof args.severityRule !== "boolean") throw new Error("args.severityRule must be true or false");
+  reviewers.forEach(checkReviewer);
   if (new Set(reviewers.map((r) => r.name)).size !== reviewers.length) throw new Error("reviewer names must be unique");
   const worst = reviewers.reduce((sum, r) => sum + r.maxRounds, 0);
   if (worst > CHILD_LIMIT) throw new Error(`the reviewers' maxRounds add up to ${worst}; pi-subagents starts at most ${CHILD_LIMIT} children per workflow; lower maxRounds (at most ${Math.floor(CHILD_LIMIT / reviewers.length)} each for ${reviewers.length} reviewers) or pass fewer reviewers`);
@@ -152,6 +168,7 @@ function taskFor(reviewer, round, findings) {
     `Round ${round} of your own review loop.`,
     `Focus: ${focusFor(reviewer)}`,
     `Read ${reviewFolder}/READ-TOKEN in this round, and return its 16 hex digits as readToken.`,
+    ...(reviewer.severityRule ? ["", SEVERITY_RULE] : []),
     "",
     "Your findings from earlier rounds (do not report these again):",
     earlierFindingsText(findings),
@@ -163,10 +180,10 @@ function isFinding(f) {
 }
 
 function missing(failure, discarded) {
-  return { kind: "missing", findings: [], high: 0, failure, ...(discarded?.length ? { discarded } : {}) };
+  return { kind: "missing", findings: [], high: 0, counted: 0, failure, ...(discarded?.length ? { discarded } : {}) };
 }
 
-function classify(result) {
+function classify(reviewer, result) {
   const out = result && result.ok ? result.structuredOutput : undefined;
   if (!out) return missing(result?.error ?? "no structured output");
   if (out.status === "blocked") return missing(`blocked: ${out.blockedReason ?? "no reason given"}`);
@@ -179,7 +196,8 @@ function classify(result) {
   }
   if (!out.findings.every(isFinding)) return missing("a finding is not an object with severity critical, major, minor or nit");
   const high = out.findings.filter((f) => HIGH.has(f.severity)).length;
-  return { kind: high === 0 ? "quiet" : "productive", findings: out.findings, high };
+  const counted = out.findings.filter((f) => COUNTED[reviewer.countFrom].has(f.severity)).length;
+  return { kind: counted === 0 ? "quiet" : "productive", findings: out.findings, high, counted };
 }
 
 function nextState(reviewer, state, round, result, outcome) {
@@ -191,6 +209,7 @@ function nextState(reviewer, state, round, result, outcome) {
     kind: outcome.kind,
     newFindings: outcome.findings.length,
     newHigh: outcome.high,
+    newCounted: outcome.counted,
     streakAfter: streak,
     runId: result?.runId,
     failure: outcome.failure,
@@ -214,20 +233,22 @@ function stopReason(reviewer, state) {
 
 function summary(reviewer, state, stop) {
   const firstQuiet = state.rounds.find((r) => r.kind === "quiet");
-  const lateHigh = firstQuiet
-    ? state.findings.filter((f) => f.round > firstQuiet.round && HIGH.has(f.severity)).map((f) => f.id)
-    : [];
+  const late = (severities) => (firstQuiet ? state.findings.filter((f) => f.round > firstQuiet.round && severities.has(f.severity)).map((f) => f.id) : []);
   return {
     reviewer: reviewer.name,
     lens: reviewer.lens ?? null,
     model: reviewer.model,
     quietRoundsToStop: reviewer.quietRoundsToStop,
     maxRounds: reviewer.maxRounds,
+    countFrom: reviewer.countFrom,
+    severityRule: reviewer.severityRule,
     stop,
     rounds: state.round,
     missingRounds: state.rounds.filter((r) => r.kind === "missing").length,
     firstQuietRound: firstQuiet ? firstQuiet.round : null,
-    highAfterFirstQuiet: lateHigh,
+    highAfterFirstQuiet: late(HIGH),
+    countedAfterFirstQuiet: late(COUNTED[reviewer.countFrom]),
+    minorAfterFirstQuiet: late(COUNTED.minor),
     perRound: state.rounds,
     findings: state.findings,
   };
@@ -253,7 +274,7 @@ function loop(reviewer, state) {
     task: taskFor(reviewer, round, state.findings),
     outputSchema,
   }).then(
-    (result) => loop(reviewer, nextState(reviewer, state, round, result, classify(result))),
+    (result) => loop(reviewer, nextState(reviewer, state, round, result, classify(reviewer, result))),
     (error) => loop(reviewer, nextState(reviewer, state, round, undefined, missing(String(error?.message ?? error)))),
   );
 }
