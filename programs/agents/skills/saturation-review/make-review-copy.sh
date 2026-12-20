@@ -122,7 +122,7 @@ clash() {
   if [ -z "$pairs" ]; then
     echo "make-review-copy: the copy of $2 ($1) differs from the commit. Paths in only one of them (< commit, > copy):" >&2
     diff <(files_of --name-only "$empty_tree" "$1" -- "${pathspec[@]}" | LC_ALL=C sort) <(git -C "$tree" ls-files | LC_ALL=C sort) | grep "^[<>]" | head -20 >&2 || true
-    fail "no two paths fold to the same name here, so this is a clash the script does not recognise or a mode or content difference; exclude one name of each pair above, or make the copy on a case-sensitive volume, and report it with the repo and both commits"
+    fail "no two paths fold to the same name here, so this is a clash the script does not recognise or a mode or content difference; exclude a path listed above if it clashes with another one, or make the copy on a case-sensitive volume, and report it with the repo and both commits"
   fi
   echo "make-review-copy: the copy of $2 ($1) differs from the commit: these paths (two spaces between names) differ only in letter case or Unicode form and cannot sit side by side in a macOS folder:" >&2
   printf '%s\n' "$pairs" >&2
