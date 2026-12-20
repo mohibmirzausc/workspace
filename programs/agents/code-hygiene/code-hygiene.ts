@@ -753,12 +753,18 @@ function isShellScript(root: string, file: string): boolean {
 
 const isDockerfile = (file: string) => DOCKERFILE.test(basename(file)) && !NOT_A_DOCKERFILE.test(file);
 
-function shellcheckRc(root: string, work: string): string {
+function shellcheckRc(root: string, work: string): { rc: string } | { error: string } {
   const rc = join(root, ".shellcheckrc");
-  if (!isRegularFile(rc)) return "--norc";
+  if (!isRegularFile(rc)) return { rc: "--norc" };
+  let text: string;
+  try {
+    text = readFileSync(rc, "utf8");
+  } catch (e) {
+    return { error: `could not read .shellcheckrc: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}` };
+  }
   const safe = join(work, "shellcheckrc");
-  writeFileSync(safe, readFileSync(rc, "utf8").split("\n").filter((l) => !SOURCE_RC_KEY.test(l)).join("\n"));
-  return `--rcfile=${safe}`;
+  writeFileSync(safe, text.split("\n").filter((l) => !SOURCE_RC_KEY.test(l)).join("\n"));
+  return { rc: `--rcfile=${safe}` };
 }
 
 const lintEnv = (env: NodeJS.ProcessEnv) => ({ PATH: "/usr/bin:/bin", LC_ALL: "en_US.UTF-8", HOME: "/var/empty", ...(env.LOCALE_ARCHIVE ? { LOCALE_ARCHIVE: env.LOCALE_ARCHIVE } : {}) });
@@ -810,6 +816,13 @@ function noteLint(found: LintIssue[], ranges: Ranges | undefined, notes: string[
   if (found.length > max) notes.push(`and ${counted(found.length - max, "more lint issue", "more lint issues")}; --json lists all`);
 }
 
+function lintFiles(tool: Linter, variable: string, files: string[], work: string, lr: Omit<LintRun, "rc">): LintIssue[] | string {
+  const bin = lr.env[variable];
+  if (!bin || !isAbsolute(bin)) return `${variable} is not set to an absolute path (the code-hygiene wrapper sets it)`;
+  const rc = tool === "shellcheck" ? shellcheckRc(lr.root, work) : { rc: "" };
+  return "error" in rc ? rc.error : runLinter(tool, bin, files, { ...lr, rc: rc.rc });
+}
+
 function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set<string>, timeoutMs: number): number | undefined {
   const listed = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env)
     .split("\0")
@@ -829,9 +842,7 @@ function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set
       if (disabled.has(tool)) continue;
       const files = listed.filter(picks);
       if (!files.length) continue;
-      const bin = ctx.env[variable];
-      const lr = { root: ctx.root, env: ctx.env, timeoutMs, rc: tool === "shellcheck" ? shellcheckRc(ctx.root, work) : "" };
-      const result = bin && isAbsolute(bin) ? runLinter(tool, bin, files, lr) : `${variable} is not set to an absolute path (the code-hygiene wrapper sets it)`;
+      const result = lintFiles(tool, variable, files, work, { root: ctx.root, env: ctx.env, timeoutMs });
       if (typeof result === "string") {
         ctx.notes.push(`${tool} not checked: ${result}`);
         continue;
