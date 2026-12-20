@@ -12,6 +12,7 @@ let
   lintersForCodeHygiene = ''
     export CODE_HYGIENE_SHELLCHECK=${pkgs.shellcheck}/bin/shellcheck
     export CODE_HYGIENE_HADOLINT=${pkgs.hadolint}/bin/hadolint
+    export CODE_HYGIENE_STRYKER=${pkgs.callPackage ./programs/stryker { }}/bin/stryker
   '';
 
   # One global instructions file per harness, assembled from

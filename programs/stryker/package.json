@@ -1,0 +1,8 @@
+{
+  "name": "stryker-wrapper",
+  "version": "10.1.1",
+  "private": true,
+  "dependencies": {
+    "@stryker-mutator/core": "10.1.1"
+  }
+}
