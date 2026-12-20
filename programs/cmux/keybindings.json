@@ -1,0 +1,18 @@
+[
+  { "key": "cmd+t", "command": "newTab" },
+  { "key": "cmd+w", "command": "closeTab" },
+  { "key": "cmd+d", "command": "splitRight" },
+  { "key": "cmd+shift+d", "command": "splitDown" },
+  { "key": "cmd+opt+ctrl+w", "command": "closeTab" },
+  { "key": "cmd+opt+ctrl+d", "command": "splitRight" },
+  { "key": "cmd+shift+opt+ctrl+d", "command": "splitDown" },
+  { "key": "cmd+1", "command": "selectWorkspaceByNumber", "args": { "index": "1" } },
+  { "key": "cmd+2", "command": "selectWorkspaceByNumber", "args": { "index": "2" } },
+  { "key": "cmd+3", "command": "selectWorkspaceByNumber", "args": { "index": "3" } },
+  { "key": "cmd+4", "command": "selectWorkspaceByNumber", "args": { "index": "4" } },
+  { "key": "cmd+5", "command": "selectWorkspaceByNumber", "args": { "index": "5" } },
+  { "key": "cmd+6", "command": "selectWorkspaceByNumber", "args": { "index": "6" } },
+  { "key": "cmd+7", "command": "selectWorkspaceByNumber", "args": { "index": "7" } },
+  { "key": "cmd+8", "command": "selectWorkspaceByNumber", "args": { "index": "8" } },
+  { "key": "cmd+9", "command": "selectWorkspaceByNumber", "args": { "index": "9" } }
+]

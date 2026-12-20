@@ -130,6 +130,9 @@ in
   home.file.".config/cmux/cmux.json".text =
     builtins.toJSON cmuxConfig;
 
+  home.file.".config/cmux-next/keybindings.json".source =
+    config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/src/workspace/programs/cmux/keybindings.json";
+
   home.file.".config/cmux/attention.py" = {
     source = ./cmux/attention.py;
     executable = true;
