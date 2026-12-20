@@ -7,9 +7,10 @@ description: Use when running the saturation review pilot (Pi only, needs pi-sub
 
 Each reviewer reviews the same change again and again. Each round it sees only its own earlier findings and must
 not report them again. A **high** finding is one with severity `critical` or `major`. A round with no new high
-finding is **quiet**. A reviewer stops after `quietRoundsToStop` quiet rounds in a row (K), after
-`maxMissingInARow` rounds in a row with no usable result (default 3), or at `maxRounds`. A missing, failed or blocked
-round leaves the quiet streak unchanged.
+finding is **quiet** (with `countFrom: "minor"`, a round is quiet only when it has no new `minor` finding either).
+A reviewer stops after `quietRoundsToStop` quiet rounds in a row (K), after `maxMissingInARow` rounds in a row with
+no usable result (default 3), or at `maxRounds`. A missing, failed or blocked round leaves the quiet streak
+unchanged.
 
 This needs Pi with pi-subagents: Claude Code cannot run it.
 
@@ -174,6 +175,15 @@ Raise K for a lens that found a high finding after a quiet round in an earlier r
 `maxRounds` when tokens matter more than a missed finding. A reviewer may set its own `quietRoundsToStop` and
 `maxRounds`, which win over the run's.
 
+### What counts as quiet, and the severity rule (pilot options)
+
+- `countFrom`: the lowest severity that makes a round not quiet. `"major"` (the default) counts `critical` and
+  `major`; `"minor"` also counts `minor`. Use `"minor"` when the reviewers' model rates real bugs `minor` (batch 1 of
+  the pilot: Sonnet 5.5 did, 6 times out of 7), at the cost of more rounds: most reviewers then run to `maxRounds`.
+- `severityRule: true` adds a fixed severity rule to each task, which replaces the reviewer agent's own: `major` is
+  any wrong behaviour the change adds or makes more likely, however rare; weak tests, docs and names are `minor`.
+- Both can be set for the run or for each reviewer, and the result shows them for each reviewer.
+
 pi-subagents starts at most 64 children per workflow, so the loop refuses to start when the reviewers' `maxRounds`
 add up to more than 64 (four lenses: at most 16 each).
 
@@ -210,8 +220,8 @@ With no `reviewers`, four reviewers run, one per lens, each in its own loop:
 - `agent-use`: how easily an AI agent uses the change: names, docs, error messages, silent failures.
 
 To pick lenses or add your own, pass a non-empty
-`reviewers: [{ name, lens?, focus?, model?, quietRoundsToStop?, maxRounds? }]`. `focus` is free text and wins over
-`lens`; a reviewer with neither reviews the overall integrity of the change.
+`reviewers: [{ name, lens?, focus?, model?, quietRoundsToStop?, maxRounds?, countFrom?, severityRule? }]`.
+`focus` is free text and wins over `lens`; a reviewer with neither reviews the overall integrity of the change.
 
 Every round is one `saturation-reviewer` child (`programs/agents/pi-subagents/saturation-reviewer.md`) with the
 review folder as its cwd. Its bash runs in the isolated probe sandbox: it reads only its cwd, the system and the
@@ -224,13 +234,15 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
   reason,                      why you chose the model, K and maxRounds
   reviewFolder,
   reviewers: [{
-    reviewer, lens, model, quietRoundsToStop, maxRounds,
+    reviewer, lens, model, quietRoundsToStop, maxRounds, countFrom, severityRule,
     stop,                      "saturated" | "failing" | "cap"
     rounds,                    rounds run
     missingRounds,             rounds with no usable result, in a row or not
     firstQuietRound,           null if no round was quiet
     highAfterFirstQuiet,       ids of high findings found after the first quiet round
-    perRound: [{ round, kind, newFindings, newHigh, streakAfter, runId, failure, discarded? }],
+    countedAfterFirstQuiet,    ids of findings at or above countFrom found after the first quiet round
+    minorAfterFirstQuiet,      ids of minor or higher findings found after the first quiet round
+    perRound: [{ round, kind, newFindings, newHigh, newCounted, streakAfter, runId, failure, discarded? }],
     findings: [{ id, round, title, severity, location, issue, evidence, suggestedFix? }]
   }]
 }
@@ -241,12 +253,19 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
   report the change as clean.** Keep the findings of its usable rounds, read `perRound[].failure` for each `missing`
   round, fix the cause and run again.
 - `stop: "cap"`: the reviewer reached `maxRounds` before K quiet rounds in a row. Treat the review as unfinished. If
-  `missingRounds` is above 0, fix those rounds' `failure` first; if not, the reviewer was still finding high issues,
-  or reported one again in new words.
-- `kind` is `quiet`, `productive` (at least one new high finding) or `missing` (no usable result: the child failed,
+  `missingRounds` is above 0, fix those rounds' `failure` first; if not, the reviewer was still finding issues
+  at or above `countFrom`, or reported one again in new words.
+- `kind` is `quiet`, `productive` (at least one new finding at or above `countFrom`; `newHigh` can be 0 when
+  `countFrom` is `"minor"`) or `missing` (no usable result: the child failed,
   was blocked, or gave no structured output). `failure` says why, for `missing` rounds only.
 - A round with the wrong `readToken` is `missing`, and its findings are kept aside in `discarded`, not counted. If every
   reviewer fails this way, the `readToken` you passed is probably wrong: compare it with `<reviewFolder>/READ-TOKEN`.
+
+`countedAfterFirstQuiet` is the yield of the extra rounds under the run's own quiet rule. `minorAfterFirstQuiet`
+shows what a `"major"` run's later rounds found below its rule, at no extra cost. Both start at the run's own first
+quiet round, which comes later under `"minor"`. To compare runs with different `countFrom` or `severityRule`, use the
+same `maxRounds` and compare `findings` and `perRound` (distinct real findings, rounds, stops), not these lists or
+severity counts.
 
 The four lenses look at the same change, so their findings overlap. Merge duplicates before you count or report
 them.

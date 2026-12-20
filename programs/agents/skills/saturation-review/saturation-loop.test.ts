@@ -158,6 +158,10 @@ for (const [name, args, error] of [
   ["a review folder with a newline", { reviewFolder: "/tmp/x\n/saturation-review.Ab12Cd" }, /reviewFolder must be/],
   ["maxRounds below quietRoundsToStop", { quietRoundsToStop: 3, maxRounds: 2 }, /maxRounds must be/],
   ["an unknown lens", { reviewers: [{ name: "x", lens: "style" }] }, /unknown lens style/],
+  ["an unknown countFrom", { countFrom: "nit" }, /countFrom must be "major" or "minor"/],
+  ["a reviewer countFrom that is not one", { reviewers: [{ name: "a", countFrom: "high" }] }, /reviewer a: countFrom must be "major" or "minor"/],
+  ["a severityRule that is not a boolean", { severityRule: "yes" }, /severityRule must be true or false/],
+  ["a reviewer severityRule that is not a boolean", { reviewers: [{ name: "a", severityRule: 1 }] }, /reviewer a: severityRule must be true or false/],
   ["two reviewers with one name", { reviewers: [{ name: "x" }, { name: "x" }] }, /names must be unique/],
   ["more than 64 rounds in all", { reviewers: [{ name: "a" }, { name: "b" }, { name: "c" }, { name: "d" }], maxRounds: 17 }, /add up to 68.*at most 16 each for 4 reviewers/],
 ] as const) {
@@ -299,4 +303,41 @@ test("missingRounds counts unusable rounds that were not in a row", async () => 
   const { result } = await runLoop({ deep: ["missing", round(), "missing", round(), round()] }, { maxRounds: 5 });
   assert.equal(result.reviewers[0].missingRounds, 2);
   assert.equal(result.reviewers[0].stop, "saturated");
+});
+
+test("with countFrom minor, a round with a minor finding is not quiet, and a nit-only round is", async () => {
+  const nit: Finding = { ...low("style"), severity: "nit" };
+  const { result } = await runLoop({ deep: [round(low()), round(nit), round()] }, { countFrom: "minor" });
+  const r = result.reviewers[0];
+  assert.equal(r.countFrom, "minor");
+  assert.deepEqual(r.perRound.map((x: { kind: string }) => x.kind), ["productive", "quiet", "quiet"]);
+  assert.deepEqual(r.perRound.map((x: { newCounted: number }) => x.newCounted), [1, 0, 0]);
+  assert.equal(r.firstQuietRound, 2);
+});
+
+test("countFrom defaults to major, and the result says so", async () => {
+  const { result } = await runLoop({ deep: [round(low()), round()] });
+  assert.equal(result.reviewers[0].countFrom, "major");
+  assert.equal(result.reviewers[0].stop, "saturated");
+});
+
+test("a reviewer's countFrom wins over the run's", async () => {
+  const { result } = await runLoop({ a: [round(low()), round(), round()], b: [round(low()), round()] }, { countFrom: "minor", reviewers: [{ name: "a" }, { name: "b", countFrom: "major" }] });
+  assert.deepEqual(result.reviewers.map((r: { countFrom: string; rounds: number }) => [r.countFrom, r.rounds]), [["minor", 3], ["major", 2]]);
+});
+
+test("countedAfterFirstQuiet lists findings at or above countFrom after the first quiet round", async () => {
+  const { result } = await runLoop({ deep: [round(), round(low("late")), round(), round()] });
+  const r = result.reviewers[0];
+  assert.deepEqual(r.countedAfterFirstQuiet, []);
+  assert.deepEqual(r.minorAfterFirstQuiet, ["deep-1"]);
+});
+
+test("severityRule puts the concrete severity rule in the task, and leaving it out keeps the task without it", async () => {
+  const { launches, result } = await runLoop({ a: [round()], b: [round()] }, { maxRounds: 1, quietRoundsToStop: 1, severityRule: true, reviewers: [{ name: "a" }, { name: "b", severityRule: false }] });
+  const task = (name: string) => launches.find((l) => l.key === `${name}-r1`)!.task;
+  assert.match(task("a"), /Severity rule for this run/);
+  assert.match(task("a"), /major: any wrong behaviour that the change adds or makes more likely/);
+  assert.doesNotMatch(task("b"), /Severity rule/);
+  assert.deepEqual(result.reviewers.map((r: { severityRule: boolean }) => r.severityRule), [true, false]);
 });

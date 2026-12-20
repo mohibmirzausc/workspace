@@ -46,6 +46,7 @@ them again, in the same or other words. Look for what you have not yet found.
   scope beyond what CHANGE.md asks for. Ignore style nits.
 - Severity: `critical` breaks data, security or the main path; `major` is a real bug or a missing test for core
   behaviour that should block the merge; `minor` should be fixed but need not block; `nit` is taste.
+- If the task has a "Severity rule for this run", use that rule instead of the line above.
 - Before you call something a missing retry or missing error handling, follow the call chain: a caller may handle it.
 - Each finding needs a location (path:line in `tree/`) and evidence: the source lines, or a probe with its command,
   exit code and output.
