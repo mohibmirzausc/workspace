@@ -25,8 +25,7 @@ test -x ~/.pi/agent/skills/saturation-review/make-review-copy.sh
 command -v nono
 ```
 
-- `extension-isolated.ts` comes from memory PR #96 (branch `feat/probe-isolated`). Pull `~/src/memory` after it
-  merges.
+- `extension-isolated.ts` comes from memory PR #96 (merged as 599a0d99). Pull `~/src/memory` if it is missing.
 - The agent and the skill reach `~/.pi/agent` only through home-manager: run `homeswitch` (or `install.sh`) after the
   workspace PR that changed them merges.
 
@@ -34,6 +33,21 @@ The reviewer agent lists only the isolated sandbox in `extensions:`, so pi-subag
 children: no memory tools, no memory guidance, no intercom, no guardrails (pi-subagents `docs/agents.md`, the
 `extensions` field). If the memory extension loads anyway, the isolated sandbox turns bash off, and the round is
 `missing`.
+
+`memory-block.test.ts` proves the block on this machine: it loads the real `extension-isolated.ts` with a fake Pi API
+and runs each way in through nono. Each one fails: `cat`, `head`, `rg`, `grep -r`, `find`, `ls`, python and node on
+the ledger, pages, sealed docs, evidence, `INDEX.md`, `START_HERE.md`, `ASKS.md`, working memories and memory
+worktrees; `git` on the memory repo or a source repo; a symlink in the review folder; `~/src`, `~/.pi`, pi-subagents
+state, `/tmp` and `$TMPDIR`; the `mem` CLI; `gh`, `curl` and git over https; Pi's own file, memory and messaging
+tools. `MEM_*` variables are gone from the environment, and bash is off when a `mem_*` tool is loaded. Its control
+shows the reviewer can still read its review folder, run `rg` and write its scratch folder. Run it after a change to
+`~/src/memory/src/probe/` or to nono:
+
+```bash
+perl -e 'alarm 600; exec @ARGV' node --test ~/.pi/agent/skills/saturation-review/memory-block.test.ts
+```
+
+It plants canaries in `/tmp` and `$TMPDIR` and leaves them.
 
 ## 1. Write CHANGE.md
 
