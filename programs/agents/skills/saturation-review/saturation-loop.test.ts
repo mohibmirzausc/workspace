@@ -4,8 +4,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 type Finding = { title: string; severity: string; location: string; issue: string; evidence: string };
-type Reply = { findings: Finding[] } | "missing" | "throws" | "blocked" | "throws-now";
-type Launch = { key: string; agent: string; cwd: string; task: string };
+const TOKEN = "0123456789abcdef";
+type Reply = { findings: Finding[]; readToken?: string } | "missing" | "throws" | "blocked" | "throws-now";
+type Launch = { key: string; agent: string; cwd: string; task: string; model?: string; outputSchema: { required: string[]; properties: Record<string, any> } };
 
 const source = readFileSync(join(import.meta.dirname, "saturation-loop.js"), "utf8");
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
@@ -27,11 +28,11 @@ async function runLoop(script: Record<string, Reply[]>, args: Record<string, unk
       if (reply === "throws") return Promise.reject(new Error("child died"));
       if (reply === "throws-now") throw new Error("launch refused");
       if (reply === "missing") return Promise.resolve({ ok: false, runId: key, error: "no output" });
-      if (reply === "blocked") return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "blocked", findings: [], blockedReason: "no folder" } });
-      return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "reviewed", findings: reply.findings } });
+      if (reply === "blocked") return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "blocked", readToken: TOKEN, findings: [], blockedReason: "no folder" } });
+      return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "reviewed", readToken: reply.readToken ?? TOKEN, findings: reply.findings } });
     },
   };
-  const fullArgs = { reviewFolder: "/var/folders/x/T/saturation-review.Ab12Cd", reason: "test", quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
+  const fullArgs = { reviewFolder: "/var/folders/x/T/saturation-review.Ab12Cd", reason: "test", readToken: TOKEN, quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
   const result = await new AsyncFunction("args", "runs", source)(fullArgs, runs);
   return { result, launches };
 }
@@ -91,6 +92,8 @@ test("the task carries only the folder, the round, the focus and the reviewer's 
   assert.equal(a3.agent, "saturation-reviewer");
   assert.equal(a3.cwd, "/var/folders/x/T/saturation-review.Ab12Cd");
   assert.equal(a3.model, undefined);
+  assert.deepEqual(a3.outputSchema.required, ["status", "readToken", "findings"]);
+  assert.doesNotMatch(a3.task, new RegExp(TOKEN));
   assert.equal(a3.outputSchema.properties.findings.items.properties.severity.enum.join(), "critical,major,minor,nit");
   assert.match(a3.task, /a-1 \[major\] a-bug/);
   assert.doesNotMatch(a3.task, /b-bug/);
@@ -111,8 +114,9 @@ for (const [name, args, error] of [
   ["no reason", { reason: undefined }, /reason is required/],
   ["a blank reason", { reason: "  " }, /reason is required/],
   ["no quietRoundsToStop", { quietRoundsToStop: undefined }, /args\.quietRoundsToStop \(K\) must be .*SKILL\.md/],
-  ["quietRoundsToStop 0", { quietRoundsToStop: 0 }, /quietRoundsToStop must be/],
-  ["quietRoundsToStop 1.5", { quietRoundsToStop: 1.5 }, /quietRoundsToStop must be/],
+  ["quietRoundsToStop 0", { quietRoundsToStop: 0 }, /args\.quietRoundsToStop \(K\) must be/],
+  ["quietRoundsToStop 1.5", { quietRoundsToStop: 1.5 }, /args\.quietRoundsToStop \(K\) must be/],
+  ["a reviewer K of 0", { quietRoundsToStop: undefined, reviewers: [{ name: "x", quietRoundsToStop: 0 }] }, /reviewer x: quietRoundsToStop must be/],
   ["no maxRounds", { maxRounds: undefined }, /args\.maxRounds must be .*SKILL\.md/],
   ["an empty reviewer list", { reviewers: [] }, /non-empty list; leave it out to run the four lenses/],
   ["reviewers that are not a list", { reviewers: { name: "a" } }, /non-empty list/],
@@ -122,6 +126,13 @@ for (const [name, args, error] of [
   ["a review folder under ~/src", { reviewFolder: "/Users/x/src/saturation-review.Ab12Cd" }, /reviewFolder must be/],
   ["a review folder with ..", { reviewFolder: "/tmp/../Users/x/saturation-review.Ab12Cd" }, /reviewFolder must be/],
   ["a review folder not made by make-review-copy.sh", { reviewFolder: "/tmp/review" }, /reviewFolder must be/],
+  ["a review folder under ~/SRC", { reviewFolder: "/Users/x/SRC/saturation-review.Ab12Cd" }, /reviewFolder must be/],
+  ["no read token", { readToken: undefined }, /args\.readToken is required: .*READ-TOKEN/],
+  ["a read token that is not 16 hex digits", { readToken: "abc" }, /args\.readToken is required/],
+  ["a run-level K that is a string", { quietRoundsToStop: "2" }, /args\.quietRoundsToStop \(K\) must be/],
+  ["a run-level cap that is a string", { maxRounds: "8" }, /args\.maxRounds must be/],
+  ["a reviewer that is a string", { reviewers: ["logic"] }, /each reviewer must be an object such as/],
+  ["a reviewer name that is a number", { reviewers: [{ name: 1 }] }, /needs a name made of/],
   ["a review folder with a newline", { reviewFolder: "/tmp/x\n/saturation-review.Ab12Cd" }, /reviewFolder must be/],
   ["maxRounds below quietRoundsToStop", { quietRoundsToStop: 3, maxRounds: 2 }, /maxRounds must be/],
   ["an unknown lens", { reviewers: [{ name: "x", lens: "style" }] }, /unknown lens style/],
@@ -216,4 +227,29 @@ test("a malformed finding makes the round unusable without losing other reviewer
   assert.equal(result.reviewers[0].perRound[0].kind, "missing");
   assert.match(result.reviewers[0].perRound[0].failure, /not an object/);
   assert.equal(result.reviewers[1].stop, "saturated");
+});
+
+test("a round without the review folder's read token is unusable, never quiet", async () => {
+  const { result } = await runLoop({ deep: [{ findings: [], readToken: "ffffffffffffffff" }, { findings: [], readToken: "" }, { findings: [] , readToken: "x" }] }, { maxRounds: 3 });
+  const r = result.reviewers[0];
+  assert.equal(r.stop, "failing");
+  assert.equal(r.missingRounds, 3);
+  assert.match(r.perRound[0].failure, /did not read READ-TOKEN/);
+});
+
+test("a severity outside the schema makes the round unusable", async () => {
+  const { result } = await runLoop({ deep: [round({ ...high(), severity: "high" }), round(), round()] });
+  assert.equal(result.reviewers[0].perRound[0].kind, "missing");
+  assert.match(result.reviewers[0].perRound[0].failure, /severity critical, major, minor or nit/);
+});
+
+test("a blocked round says it was blocked, with its reason or without one", async () => {
+  const { result } = await runLoop({ deep: ["blocked", round(), round()] });
+  assert.equal(result.reviewers[0].perRound[0].failure, "blocked: no folder");
+});
+
+test("missingRounds counts unusable rounds that were not in a row", async () => {
+  const { result } = await runLoop({ deep: ["missing", round(), "missing", round(), round()] }, { maxRounds: 5 });
+  assert.equal(result.reviewers[0].missingRounds, 2);
+  assert.equal(result.reviewers[0].stop, "saturated");
 });

@@ -5,7 +5,7 @@ exec 3>&1 1>&2
 
 usage() {
   echo "usage: make-review-copy.sh <repo> <base> <head> <change.md> [excluded path ...]"
-  echo "prints the review folder: tree/ (git repo with commits pr-base and pr-head only), change.diff, CHANGE.md"
+  echo "prints the review folder: tree/ (git repo with commits pr-base and pr-head only), change.diff, CHANGE.md, READ-TOKEN"
   exit 2
 }
 
@@ -19,53 +19,76 @@ repo=$1 base=$2 head=$3 change=$4
 shift 4
 [ -f "$change" ] || fail "no change description at $change"
 
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES
+unset GIT_CONFIG_PARAMETERS
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.precomposeunicode GIT_CONFIG_VALUE_0=false
 
 resolved() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 memory_home=$(cd "${MEM_HOME:-$HOME/src/memory}" 2>/dev/null && pwd -P || true)
 memory_paths=(ledger pages sealed agents ASKS.md INDEX.md START_HERE.md docs/fleet-backlog.md)
 empty_tree=$(git hash-object -t tree /dev/null)
 
-top=$(git -C "$repo" rev-parse --show-toplevel)
-common=$(cd "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)
-src() { git -C "$top" -c core.autocrlf=false -c core.hooksPath=/dev/null -c submodule.recurse=false "$@"; }
-head_sha=$(src rev-parse --verify --quiet "$head^{commit}") || fail "no commit $head in $top"
-src rev-parse --verify --quiet "$base^{commit}" >/dev/null || fail "no commit $base in $top"
-base_sha=$(src merge-base "$base" "$head") || fail "$base and $head share no history"
-[ "$base_sha" != "$head_sha" ] || fail "base already contains head, so the change is empty"
-
-holds_memory() {
-  [ -n "$memory_home" ] && [ "$common" = "$memory_home/.git" ] && return 0
-  local p
-  for p in ledger ASKS.md; do
-    src cat-file -e "$head_sha:$p" 2>/dev/null && return 0
-    src cat-file -e "$base_sha:$p" 2>/dev/null && return 0
-  done
-  return 1
-}
-
-excluded=("$@")
-holds_memory && excluded+=("${memory_paths[@]}")
-pathspec=(.)
-for p in ${excluded[@]+"${excluded[@]}"}; do pathspec+=(":(exclude)$p"); done
-
-for sha in "$base_sha" "$head_sha"; do
-  src diff-tree -r --raw "$empty_tree" "$sha" -- "${pathspec[@]}" | awk '$2 == "160000" { found = 1 } END { exit !found }' &&
-    fail "$sha holds a submodule entry, which the review copy cannot hold; exclude its path"
-  clash=$(src diff-tree -r --name-only "$empty_tree" "$sha" -- "${pathspec[@]}" | tr '[:upper:]' '[:lower:]' | sort | uniq -d | sed -n 1p)
-  [ -z "$clash" ] || fail "$sha holds paths that differ only in letter case ($clash), which a macOS folder cannot hold"
-done
-src diff-tree -r --quiet "$base_sha" "$head_sha" -- "${pathspec[@]}" &&
-  fail "the change is empty once ${excluded[*]:-nothing} is left out"
-
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 parent=$(cd "${TMPDIR:-/tmp}" && pwd -P)
 for shared in ${memory_home:+"$memory_home"} "$(resolved "$HOME/src")" "$(resolved "$HOME/.pi")" "$HOME/src" "$HOME/.pi"; do
   case "$(lower "$parent/")" in
     "$(lower "$shared")"/*) fail "refusing review folder inside a shared tree: $parent" ;;
   esac
 done
+
+top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || fail "$repo is not a git repository"
+common=$(cd "$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)
+head_sha=$(git -C "$top" rev-parse --verify --quiet "$head^{commit}") || fail "no commit $head in $top"
+base_tip=$(git -C "$top" rev-parse --verify --quiet "$base^{commit}") || fail "no commit $base in $top"
+
+look() { git -C "$top" "$@"; }
+
+base_sha=$(look merge-base "$base_tip" "$head_sha") || fail "$base and $head share no history"
+[ "$base_sha" != "$head_sha" ] || fail "base already contains head, so the change is empty"
+
+holds_memory() {
+  [ -n "$memory_home" ] && [ "$common" = "$memory_home/.git" ] && return 0
+  local p
+  for p in ledger ASKS.md; do
+    look cat-file -e "$head_sha:$p" 2>/dev/null && return 0
+    look cat-file -e "$base_sha:$p" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+files_of() { look diff-tree -r "$@"; }
+
+for p in "$@"; do
+  [ -n "$(files_of --name-only "$empty_tree" "$base_sha" -- "$p")$(files_of --name-only "$empty_tree" "$head_sha" -- "$p")" ] ||
+    fail "excluded path $p matches nothing in base or head; check its spelling"
+done
+excluded=("$@")
+holds_memory && excluded+=("${memory_paths[@]}")
+pathspec=(.)
+for p in ${excluded[@]+"${excluded[@]}"}; do pathspec+=(":(exclude)$p"); done
+
+for sha in "$base_sha" "$head_sha"; do
+  files_of --raw "$empty_tree" "$sha" -- "${pathspec[@]}" | awk '$2 == "160000" { found = 1 } END { exit !found }' &&
+    fail "$sha holds a submodule entry, which the review copy cannot hold; exclude its path"
+done
+look diff-tree -r --quiet "$base_sha" "$head_sha" -- "${pathspec[@]}" &&
+  fail "the change is empty once ${excluded[*]:-nothing} is left out"
+
+source_git=$(cd "$(mktemp -d "$parent/saturation-source.XXXXXX")" && pwd -P)
+git init -q --bare --template= "$source_git"
+mkdir -p "$source_git/objects/info"
+echo "$common/objects" >"$source_git/objects/info/alternates"
+src() { git --git-dir="$source_git" "$@"; }
+
+filtered_tree() {
+  local index="$source_git/filtered.index"
+  rm -f "$index"
+  files_of -z --raw "$empty_tree" "$1" -- "${pathspec[@]}" |
+    perl -0 -ne 'chomp; if ($. % 2) { (undef, $m, undef, $s) = split / / } else { print "$m $s\t$_\0" }' |
+    GIT_INDEX_FILE="$index" src update-index -z --index-info
+  GIT_INDEX_FILE="$index" src write-tree
+}
 
 out=$(cd "$(mktemp -d "$parent/saturation-review.XXXXXX")" && pwd -P)
 finished=0
@@ -81,14 +104,18 @@ snapshot() {
   git -C "$tree" read-tree --empty
   git -C "$tree" clean -ffdxq
   if ! src diff-tree -r --quiet "$empty_tree" "$1" -- "${pathspec[@]}"; then
-    GIT_INDEX_FILE="$out/.index" src --attr-source="$empty_tree" --work-tree="$tree" checkout -q --no-recurse-submodules "$1" -- "${pathspec[@]}"
-    rm -f "$out/.index"
+    GIT_INDEX_FILE="$source_git/checkout.index" src --attr-source="$empty_tree" --work-tree="$tree" checkout -q --no-recurse-submodules "$1" -- "${pathspec[@]}"
+    rm -f "$source_git/checkout.index"
   fi
   git -C "$tree" add -A -f
   git -C "$tree" commit -q --allow-empty --no-verify --no-gpg-sign -m "$2"
+  [ "$(git -C "$tree" rev-parse "HEAD^{tree}")" = "$(filtered_tree "$1")" ] ||
+    fail "the copy of $1 differs from the commit: paths that differ only in letter case or Unicode form cannot sit side by side in a macOS folder"
 }
 
-git -C "$tree" init -q -b review
+git -C "$tree" init -q --template= -b review
+mkdir -p "$tree/.git/info"
+printf '* !text !eol !ident !filter !working-tree-encoding !diff !merge\n' >"$tree/.git/info/attributes"
 snapshot "$base_sha" base
 snapshot "$head_sha" head
 git -C "$tree" tag pr-base HEAD~1
@@ -96,5 +123,6 @@ git -C "$tree" tag pr-head HEAD
 
 src diff-tree -r -p -M "$base_sha" "$head_sha" -- "${pathspec[@]}" >"$out/change.diff"
 cp "$change" "$out/CHANGE.md"
+od -An -N8 -tx1 /dev/urandom | tr -d ' \n' >"$out/READ-TOKEN"
 finished=1
 echo "$out" >&3
