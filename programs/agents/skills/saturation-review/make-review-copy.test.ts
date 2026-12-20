@@ -222,7 +222,7 @@ test("paths that differ only in letter case are refused", () => {
   const head = gitlinkCommit(f.repo, "100644", "readme", blob);
   const r = runCopy(f, base, head);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /differ only in letter case/);
+  assert.match(r.stderr, /differs from the commit: paths that differ only in letter case/);
 });
 
 test("the source repo's config, attributes and hooks change neither the copy nor the diff", () => {
@@ -249,4 +249,108 @@ test("a base and head with no shared history are refused with a message", () => 
   const r = runCopy(f, base, head);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /share no history/);
+});
+
+function blobOf(cwd: string, rev: string, path: string) {
+  return git(cwd, "rev-parse", `${rev}:${path}`);
+}
+
+function headWithBlobs(f: ReturnType<typeof freshRepo>, files: Record<string, string>) {
+  const base = commit(f.repo, { keep: "k\n" }, "base");
+  for (const [path, text] of Object.entries(files)) {
+    const blob = execFileSync("git", ["-C", f.repo, "hash-object", "-w", "--stdin"], { input: text, encoding: "utf8" }).trim();
+    git(f.repo, "-c", "core.precomposeunicode=false", "update-index", "--add", "--cacheinfo", `100644,${blob},${path}`);
+  }
+  git(f.repo, "-c", "core.precomposeunicode=false", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "head");
+  assert.equal(git(f.repo, "-c", "core.quotepath=false", "ls-tree", "--name-only", "HEAD").split("\n").length, Object.keys(files).length + 1);
+  return { base, head: git(f.repo, "rev-parse", "HEAD") };
+}
+
+test("head's own .gitattributes rewrite neither the copy's commits nor the diffs", () => {
+  const f = freshRepo();
+  const { base, head } = headWithBlobs(f, { ".gitattributes": "* text\nid.txt ident\n*.js -diff\n", "crlf.txt": "a\r\nb\r\n", "id.txt": "$Id: deadbeef $\n", "a.js": "a=evil()\n" });
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 0, r.stderr);
+  const out = r.stdout.trim();
+  const tree = join(out, "tree");
+  for (const path of ["crlf.txt", "id.txt", "a.js", ".gitattributes"]) assert.equal(blobOf(tree, "pr-head", path), blobOf(f.repo, head, path), path);
+  assert.match(readFileSync(join(out, "change.diff"), "utf8"), /^\+a=evil\(\)$/m);
+  assert.match(git(tree, "diff", "pr-base", "pr-head", "--", "a.js"), /^\+a=evil\(\)$/m);
+});
+
+test("the source repo's info/attributes, filters and index settings reach neither the copy nor the source's .git", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { "a.ts": "a\n" }, "base");
+  const head = commit(f.repo, { "a.ts": "b\n" }, "head");
+  writeFileSync(join(f.repo, ".git/info/attributes"), "* filter=evil\n*.ts -diff\n");
+  git(f.repo, "config", "filter.evil.smudge", "echo SMUDGED");
+  git(f.repo, "config", "core.splitIndex", "true");
+  const before = execFileSync("find", [join(f.repo, ".git")], { encoding: "utf8" });
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(join(r.stdout.trim(), "tree/a.ts"), "utf8"), "b\n");
+  assert.match(readFileSync(join(r.stdout.trim(), "change.diff"), "utf8"), /^\+b$/m);
+  assert.equal(execFileSync("find", [join(f.repo, ".git")], { encoding: "utf8" }), before);
+});
+
+test("git config and templates from the caller's environment do not reach the copy", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { "a.ts": "a\n" }, "base");
+  const head = commit(f.repo, { "a.ts": "b\n", ".gitattributes": "* filter=x\n" }, "head");
+  const template = join(f.root, "template");
+  mkdirSync(join(template, "hooks"), { recursive: true });
+  const marker = join(f.root, "template-hook-ran");
+  writeFileSync(join(template, "hooks/post-commit"), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+  const r = spawnSync("bash", [script, f.repo, base, head, f.change], {
+    encoding: "utf8",
+    env: { ...process.env, MEM_HOME: join(f.root, "no-memory"), TMPDIR: f.tmp, GIT_TEMPLATE_DIR: template, GIT_CONFIG_PARAMETERS: "'filter.x.smudge'='echo INJECTED' 'core.autocrlf'='true'" },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(join(r.stdout.trim(), "tree/a.ts"), "utf8"), "b\n");
+  assert.equal(existsSync(marker), false);
+  assert.equal(existsSync(join(r.stdout.trim(), "tree/.git/hooks")), false);
+});
+
+for (const [name, files] of [
+  ["folders", { "Dir/a": "a\n", "dir/b": "b\n" }],
+  ["a file and a folder", { Foo: "a\n", "foo/bar": "b\n" }],
+  ["non-ASCII letters", { "\u00c4.txt": "safe\n", "\u00e4.txt": "evil\n" }],
+  ["Unicode forms", { "caf\u00e9": "nfc\n", "cafe\u0301": "nfd\n" }],
+] as const) {
+  test(`${name} that clash on a macOS folder are refused, not dropped`, () => {
+    const f = freshRepo();
+    const { base, head } = headWithBlobs(f, files);
+    const r = runCopy(f, base, head);
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /differs from the commit/);
+  });
+}
+
+test("a misspelled excluded path and a folder that is not a repo are refused with a message", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { a: "a\n" }, "base");
+  const head = commit(f.repo, { a: "b\n" }, "head");
+  const r1 = runCopy(f, base, head, ["secrets-typo"]);
+  assert.equal(r1.status, 1);
+  assert.match(r1.stderr, /excluded path secrets-typo matches nothing/);
+  const r2 = runCopy({ ...f, repo: f.tmp }, base, head);
+  assert.equal(r2.status, 1);
+  assert.match(r2.stderr, /is not a git repository/);
+});
+
+test("each copy has its own random read token", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { a: "a\n" }, "base");
+  const head = commit(f.repo, { a: "b\n" }, "head");
+  const tokens = [runCopy(f, base, head), runCopy(f, base, head)].map((r) => readFileSync(join(r.stdout.trim(), "READ-TOKEN"), "utf8"));
+  for (const token of tokens) assert.match(token, /^[0-9a-f]{16}$/);
+  assert.notEqual(tokens[0], tokens[1]);
+});
+
+test("a file named in the decomposed Unicode form is copied under that exact name", () => {
+  const f = freshRepo();
+  const { base, head } = headWithBlobs(f, { "cafe\u0301.txt": "nfd\n" });
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(git(join(r.stdout.trim(), "tree"), "rev-parse", "pr-head^{tree}"), git(f.repo, "rev-parse", `${head}^{tree}`));
 });

@@ -15,7 +15,8 @@ This needs Pi with pi-subagents: Claude Code cannot run it.
 
 ## Before you start
 
-Check all of these. If one fails, every reviewer round fails to start, and the result says `failing`:
+Check all of these. If one fails, no reviewer can read the change: each round is `missing`, and the result says
+`failing` (or `cap` with only `missing` rounds when `maxRounds` is below `maxMissingInARow`):
 
 ```bash
 test -f ~/src/memory/src/probe/extension-isolated.ts
@@ -31,7 +32,8 @@ command -v nono
 
 The reviewer agent lists only the isolated sandbox in `extensions:`, so pi-subagents loads no other extension in its
 children: no memory tools, no memory guidance, no intercom, no guardrails (pi-subagents `docs/agents.md`, the
-`extensions` field).
+`extensions` field). If the memory extension loads anyway, the isolated sandbox turns bash off, and the round is
+`missing`.
 
 ## 1. Write CHANGE.md
 
@@ -60,10 +62,13 @@ Scope: src/upload/client.ts and its tests.
 It prints one line: a new folder made with `mktemp -d`, outside `~/src` and `~/.pi`. Messages go to stderr.
 
 - `tree/`: the code at head, in a git repository with only two commits, tagged `pr-base` and `pr-head`. Nothing
-  after head is in it, so a reviewer cannot read a later fix. `tree/` is head exactly: the source repo's config,
-  `.gitattributes`, filters, LFS and hooks do not change it.
+  after head is in it, so a reviewer cannot read a later fix. `tree/` is head exactly (the script checks the tree ids): the source
+  repo's config, `info/attributes`, `.gitattributes`, filters, LFS and hooks do not change it, and the caller's git
+  config does not either.
 - `change.diff`: the diff from the merge base of base and head to head.
 - `CHANGE.md`: a copy of `<change.md>`.
+- `READ-TOKEN`: 16 random hex digits. Pass them to the loop as `readToken`. A reviewer must read the file and return
+  the token, so a round in which the reviewer could not read the review folder never counts as quiet.
 
 For the memory repo, or any repo whose base or head holds `ledger/` or `ASKS.md` (so a clone of it too), it leaves
 out `ledger`, `pages`, `sealed`, `agents`, `ASKS.md`, `INDEX.md`, `START_HERE.md` and `docs/fleet-backlog.md`. Name
@@ -72,8 +77,11 @@ other paths to leave out after `<change.md>`.
 It refuses, with exit 1 and a message, when:
 
 - base already contains head, or the change is empty once the excluded paths are left out;
-- base and head share no history;
-- base or head holds a submodule entry, or two paths that differ only in letter case;
+- `<repo>` is not a git repository, or base and head share no history;
+- an excluded path you named matches nothing in base or head (a typo would leave the path in);
+- base or head holds a submodule entry;
+- the copy's tree would differ from the commit's, for example because two paths differ only in letter case or
+  Unicode form and cannot sit side by side in a macOS folder;
 - `$TMPDIR` is inside `~/src`, `~/.pi` or the memory folder (in any letter case).
 
 The folder stays after the run. It is in the system temp folder, which macOS clears; delete it yourself only if you
@@ -105,6 +113,7 @@ subagent({
   async: true,
   args: {
     reviewFolder: "<the folder make-review-copy.sh printed>",
+    readToken: "<the content of READ-TOKEN in that folder>",
     quietRoundsToStop: 2,
     maxRounds: 8,
     reason: "normal change: 300 lines in one module, no security surface",
@@ -116,8 +125,9 @@ subagent({
 - `reviewFolder` must be the exact folder the copy script printed (`…/saturation-review.XXXXXX`). The loop refuses
   any other folder, because it becomes every reviewer's readable working folder.
 - Use `async: true`. A run can take dozens of reviewer rounds, one after another per reviewer. pi-subagents wakes
-  you when the workflow ends; its completion message holds the return value, and `status.json` in the run folder
-  holds it in full (`workflow.value`).
+  you when the workflow ends. Its completion message holds the return value (cut short when long) and names the run
+  folder ("Retention-managed async directory"); `status.json` in that folder holds the whole value under
+  `workflow.value`.
 
 With no `reviewers`, four reviewers run, one per lens, each in its own loop:
 
@@ -144,6 +154,7 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
     reviewer, lens, quietRoundsToStop, maxRounds,
     stop,                      "saturated" | "failing" | "cap"
     rounds,                    rounds run
+    missingRounds,             rounds with no usable result, in a row or not
     firstQuietRound,           null if no round was quiet
     highAfterFirstQuiet,       ids of high findings found after the first quiet round
     perRound: [{ round, kind, newFindings, newHigh, streakAfter, runId, failure }],
@@ -153,10 +164,12 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
 ```
 
 - `stop: "saturated"`: K quiet rounds in a row. This is the normal end.
-- `stop: "failing"`: the reviewer had `maxMissingInARow` unusable rounds in a row. **It did not review: do not report
-  the change as clean.** Read `perRound[].failure` for each `missing` round, fix the cause and run again.
-- `stop: "cap"`: the reviewer reached `maxRounds` while it was still finding high issues. Treat the review as
-  unfinished.
+- `stop: "failing"`: the reviewer had `maxMissingInARow` unusable rounds in a row. **Its review is unfinished: do not
+  report the change as clean.** Keep the findings of its usable rounds, read `perRound[].failure` for each `missing`
+  round, fix the cause and run again.
+- `stop: "cap"`: the reviewer reached `maxRounds` before K quiet rounds in a row. Treat the review as unfinished. If
+  `missingRounds` is above 0, fix those rounds' `failure` first; if not, the reviewer was still finding high issues,
+  or reported one again in new words.
 - `kind` is `quiet`, `productive` (at least one new high finding) or `missing` (no usable result: the child failed,
   was blocked, or gave no structured output). `failure` says why, for `missing` rounds only.
 

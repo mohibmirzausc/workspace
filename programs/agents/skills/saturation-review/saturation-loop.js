@@ -6,14 +6,19 @@ const LENSES = {
 };
 const CHILD_LIMIT = 64;
 const HIGH = new Set(["critical", "major"]);
+const SEVERITIES = new Set(["critical", "major", "minor", "nit"]);
 const maxMissingInARow = args.maxMissingInARow ?? 3;
 const reviewFolder = args.reviewFolder;
 const reason = args.reason;
+const readToken = args.readToken;
 const REVIEW_FOLDER_NAME = /^saturation-review\.[A-Za-z0-9]{6}$/;
 const SHARED_PARTS = new Set(["src", ".pi", "memory", ".worktrees"]);
 const askedReviewers = args.reviewers ?? Object.keys(LENSES).map((lens) => ({ name: lens, lens }));
 if (!Array.isArray(askedReviewers) || askedReviewers.length === 0) {
   throw new Error("args.reviewers must be a non-empty list; leave it out to run the four lenses");
+}
+if (!askedReviewers.every((r) => r !== null && typeof r === "object" && !Array.isArray(r))) {
+  throw new Error('each reviewer must be an object such as { name: "logic", lens: "logic" }');
 }
 const reviewers = askedReviewers.map((r) => ({
   ...r,
@@ -32,22 +37,27 @@ function checkReviewFolder() {
     reviewFolder.startsWith("/") &&
     !/[\n\r]/.test(reviewFolder) &&
     REVIEW_FOLDER_NAME.test(parts[parts.length - 1]) &&
-    !parts.some((part) => part === ".." || SHARED_PARTS.has(part));
+    !parts.some((part) => part === ".." || SHARED_PARTS.has(part.toLowerCase()));
   if (!isCopy) throw new Error(`args.reviewFolder must be the absolute path make-review-copy.sh printed (…/saturation-review.XXXXXX, outside ~/src and ~/.pi); got ${JSON.stringify(reviewFolder)}`);
 }
 
 function checkArgs() {
   checkReviewFolder();
+  if (typeof readToken !== "string" || !/^[0-9a-f]{16}$/.test(readToken)) {
+    throw new Error("args.readToken is required: the content of READ-TOKEN in the review folder (cat <reviewFolder>/READ-TOKEN)");
+  }
   if (!isCount(maxMissingInARow)) throw new Error("maxMissingInARow must be a whole number of at least 1");
   if (typeof reason !== "string" || reason.trim() === "") throw new Error("args.reason is required: say why you chose quietRoundsToStop and maxRounds");
-  if (!isCount(args.quietRoundsToStop) && reviewers.some((r) => r.quietRoundsToStop === undefined)) {
+  const runK = args.quietRoundsToStop !== undefined || reviewers.some((r) => r.quietRoundsToStop === undefined);
+  if (runK && !isCount(args.quietRoundsToStop)) {
     throw new Error("args.quietRoundsToStop (K) must be a whole number of at least 1: set it and args.maxRounds for the run (SKILL.md has a table of starting values)");
   }
-  if (!isCount(args.maxRounds) && reviewers.some((r) => r.maxRounds === undefined)) {
+  const runCap = args.maxRounds !== undefined || reviewers.some((r) => r.maxRounds === undefined);
+  if (runCap && !isCount(args.maxRounds)) {
     throw new Error("args.maxRounds must be a whole number of at least 1: set it and args.quietRoundsToStop for the run (SKILL.md has a table of starting values)");
   }
   for (const r of reviewers) {
-    if (!r.name) throw new Error("every reviewer needs a name");
+    if (typeof r.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(r.name)) throw new Error("every reviewer needs a name made of letters, digits, - or _");
     if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
     if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
     if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
@@ -74,9 +84,10 @@ const findingSchema = {
 
 const outputSchema = {
   type: "object",
-  required: ["status", "findings"],
+  required: ["status", "readToken", "findings"],
   properties: {
     status: { type: "string", enum: ["reviewed", "blocked"] },
+    readToken: { type: "string" },
     blockedReason: { type: "string" },
     findings: { type: "array", items: findingSchema },
   },
@@ -108,17 +119,20 @@ function taskFor(reviewer, round, findings) {
 }
 
 function isFinding(f) {
-  return f !== null && typeof f === "object" && typeof f.severity === "string";
+  return f !== null && typeof f === "object" && SEVERITIES.has(f.severity);
+}
+
+function missing(failure) {
+  return { kind: "missing", findings: [], high: 0, failure };
 }
 
 function classify(result) {
   const out = result && result.ok ? result.structuredOutput : undefined;
-  if (!out || out.status !== "reviewed" || !Array.isArray(out.findings)) {
-    return { kind: "missing", findings: [], high: 0, failure: out?.blockedReason ?? result?.error ?? "no structured output" };
-  }
-  if (!out.findings.every(isFinding)) {
-    return { kind: "missing", findings: [], high: 0, failure: "a finding is not an object with a severity" };
-  }
+  if (!out) return missing(result?.error ?? "no structured output");
+  if (out.status === "blocked") return missing(`blocked: ${out.blockedReason ?? "no reason given"}`);
+  if (out.status !== "reviewed" || !Array.isArray(out.findings)) return missing("structured output without status reviewed and a findings list");
+  if (out.readToken !== readToken) return missing("wrong or no readToken: the reviewer did not read READ-TOKEN in the review folder");
+  if (!out.findings.every(isFinding)) return missing("a finding is not an object with severity critical, major, minor or nit");
   const high = out.findings.filter((f) => HIGH.has(f.severity)).length;
   return { kind: high === 0 ? "quiet" : "productive", findings: out.findings, high };
 }
@@ -164,6 +178,7 @@ function summary(reviewer, state, stop) {
     maxRounds: reviewer.maxRounds,
     stop,
     rounds: state.round,
+    missingRounds: state.rounds.filter((r) => r.kind === "missing").length,
     firstQuietRound: firstQuiet ? firstQuiet.round : null,
     highAfterFirstQuiet: lateHigh,
     perRound: state.rounds,
@@ -192,7 +207,7 @@ function loop(reviewer, state) {
     outputSchema,
   }).then(
     (result) => loop(reviewer, nextState(reviewer, state, round, result, classify(result))),
-    (error) => loop(reviewer, nextState(reviewer, state, round, undefined, { kind: "missing", findings: [], high: 0, failure: String(error?.message ?? error) })),
+    (error) => loop(reviewer, nextState(reviewer, state, round, undefined, missing(String(error?.message ?? error)))),
   );
 }
 
