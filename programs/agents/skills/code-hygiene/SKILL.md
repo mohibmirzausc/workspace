@@ -106,7 +106,7 @@ Rules for the answers:
 
 - A "not-useful" answer with a true reason is as good as a test. Do not write a test only to make a mutant go away.
 - A test that kills a mutant must assert the behaviour the code should have, not only what it does now. If the
-  current behaviour looks wrong, report it instead of locking it in with a test.
+  current behaviour looks wrong, tell the user (or say so in the PR) instead of locking it in with a test.
 - `equivalent` means no test through the code's normal inputs can tell the mutant from the original. Replacing
   built-ins or mocking library methods does not count. Give the reason in one line with `--why`; code-hygiene
   refuses `equivalent` without it.

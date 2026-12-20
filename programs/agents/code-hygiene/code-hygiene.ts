@@ -997,7 +997,7 @@ function mutantsMain(mode: Mode, base: string | undefined, json: boolean): numbe
   } catch (e) {
     r = { errors: [`code-hygiene crashed: ${(e as Error).stack ?? String(e)}`], notes: [], shown: [] };
   }
-  const lines = [...r.errors.map((e) => `error: ${e}`), ...r.notes.map((n) => `note: ${printable(n)}`), ...(r.shown.length ? [MUTANTS_ADVICE] : []), mutantsVerdict(r)];
+  const lines = [...r.errors.map((e) => `error: ${printable(e)}`), ...r.notes.map((n) => `note: ${printable(n)}`), ...(r.shown.length ? [MUTANTS_ADVICE] : []), mutantsVerdict(r)];
   console.log(json ? JSON.stringify(r, null, 2) : lines.join("\n"));
   const exit = r.errors.length ? 2 : 0;
   recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: null, mutants: r.summary ?? null });
@@ -1022,7 +1022,7 @@ function answerMain(args: string[]): number {
   const run = { root, ranges: new Map(), skip: ignoredBy(config.ignore), env: process.env, config: config.mutants, stateDir: stateDir(process.env) };
   const a = answerMutant(args, root, run.stateDir, (m) => verifyKill(run, m));
   if (a.error || !a.record) {
-    console.error(a.error);
+    console.error((a.error ?? "no answer recorded").split("\n").map(printable).join("\n"));
     return 2;
   }
   recordRun(a.record);

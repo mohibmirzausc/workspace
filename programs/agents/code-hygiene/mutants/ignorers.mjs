@@ -1,4 +1,4 @@
-const LOG_LEVELS = new Set(["debug", "info", "warn", "warning", "error", "trace", "verbose", "fatal", "log"]);
+const LOG_LEVELS = new Set(["debug", "info", "warn", "warning", "trace", "verbose"]);
 const LOGGER_OBJECTS = new Set(["log", "logger", "logging", "debugLog"]);
 const QUIET_CONSOLE = new Set(["debug", "info", "trace", "warn", "time", "timeEnd", "timeLog", "group", "groupEnd", "table", "dir", "count"]);
 const TIMER_CALLS = new Map([["setTimeout", 1], ["setInterval", 1], ["sleep", 0], ["delay", 0], ["wait", 0], ["sleepMs", 0]]);
@@ -135,6 +135,13 @@ function isMessageArgument(path) {
   return obj === "console" || OUTPUT_CALLS.has(name) || ((obj === "stdout" || obj === "stderr") && name === "write");
 }
 
+const isBareReturn = (node) => !node.argument || (node.argument.type === "Identifier" && node.argument.name === "undefined");
+
+function lastInFunction(tryPath) {
+  const block = tryPath?.parentPath;
+  return Boolean(block?.isBlockStatement() && block.parentPath?.isFunction() && block.node.body.at(-1) === tryPath.node);
+}
+
 function doesNothingMore(catchPath) {
   const body = catchPath.node.body.body;
   if (body.length !== 1) return false;
@@ -145,7 +152,7 @@ function doesNothingMore(catchPath) {
     const block = tryPath.parentPath;
     return Boolean(block?.isBlockStatement() && block.parentPath?.isLoop() && block.node.body.at(-1) === tryPath.node);
   }
-  if (only.type === "ReturnStatement") return !only.argument || (only.argument.type === "Identifier" && only.argument.name === "undefined");
+  if (only.type === "ReturnStatement") return isBareReturn(only) && lastInFunction(catchPath.parentPath);
   const e = only.type === "ExpressionStatement" ? only.expression : undefined;
   return e?.type === "AssignmentExpression" && e.operator === "=" && e.right.type === "Identifier" && e.right.name === "undefined";
 }

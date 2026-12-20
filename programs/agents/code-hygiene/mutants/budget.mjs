@@ -16,6 +16,7 @@ export const KEEP_ORDER = [
   "BooleanLiteral",
   "UnaryOperator",
   "BlockStatement",
+  "CallExpression",
   "StringLiteral",
   "UpdateOperator",
   "ObjectLiteral",
