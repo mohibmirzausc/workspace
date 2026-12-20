@@ -9,7 +9,7 @@ const HIGH = new Set(["critical", "major"]);
 const COUNTED = { major: HIGH, minor: new Set(["critical", "major", "minor"]) };
 const SEVERITY_RULE = [
   "Severity rule for this run (it replaces the severity guidance in your instructions):",
-  "- critical: data is lost or corrupted, a security hole, or the change fails at its main purpose.",
+  "- critical: data is lost or corrupted, a security hole (always critical, even if rare), or the change fails at its main purpose.",
   "- major: any wrong behaviour that the change adds or makes more likely and that can happen in real use, even if it is rare or easy to fix. Rate by what goes wrong, not by how likely it is or whether it should block the merge.",
   "- minor: no wrong behaviour, but a weak or missing test, unclear docs, names or messages, or a risk for later changes.",
   "- nit: taste or style.",
