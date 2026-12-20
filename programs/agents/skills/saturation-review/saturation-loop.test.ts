@@ -150,6 +150,8 @@ for (const [name, args, error] of [
   ["a model with a trailing colon", { model: "anthropic/claude-sonnet-5-5:" }, /args\.model is required/],
   ["a misspelled thinking level", { model: "anthropic/claude-sonnet-5-5:hgih" }, /args\.model: .*unknown thinking level; did you mean :high\?/],
   ["a thinking level that is not one", { model: "anthropic/claude-sonnet-5-5:huge" }, /did you mean :high\?/],
+  ["a shortened thinking level", { model: "anthropic/claude-sonnet-5-5:med" }, /did you mean :medium\?/],
+  ["a misspelled level closer to one level than to another", { model: "anthropic/claude-sonnet-5-5:xhig" }, /did you mean :xhigh\?/],
   ["a reviewer model with a misspelled level", { reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5:medim" }] }, /reviewer a: .*did you mean :medium\?/],
   ["a run model given but not valid while every reviewer has one", { model: "x", reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5" }] }, /args\.model is required/],
   ["a reviewer model that is not valid", { reviewers: [{ name: "a", model: "haiku" }] }, /reviewer a: model must be provider\/id/],

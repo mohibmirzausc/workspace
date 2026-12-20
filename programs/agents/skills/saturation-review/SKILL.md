@@ -114,9 +114,11 @@ It refuses, with exit 1 and a message, when:
   `.worktrees` (in any letter case), which the loop would refuse;
 - base and head share no history in a shallow clone: fetch more history first.
 
-When the copy differs from a commit, the script lists each group of paths that differ only in letter case or Unicode
-form, exactly as stored (at most 20 groups). Pass one name of each group as an excluded path, or make the copy on a
-case-sensitive volume. If it lists no group, a file mode or content differs, which is a bug in the script.
+When the copy differs from a commit, the script lists each group of paths or folders that fold to the same name
+(letter case, including `ß`/`SS` and `σ`/`ς`, or Unicode form), exactly as stored, two spaces between names, at most 20
+groups. Pass one name of each group as an excluded path, or make the copy on a case-sensitive volume. If it finds no
+group, it lists the paths in only one of the two and asks for a report. A name that is not valid UTF-8 cannot be
+checked out on APFS at all: git says "Illegal byte sequence".
 
 Symlinks are copied as they are in the commit, also when they point outside the tree. The reviewer sandbox refuses
 reads through them (`memory-block.test.ts` checks a symlink to the memory folder).
@@ -147,7 +149,8 @@ small one for `agent-use`. When every reviewer has its own `model`, the run's `m
 
 The reviewer agent sets `thinking: high`. A bare `provider/id` keeps it; a suffix such as `:low` or `:medium` replaces
 it (pi-subagents: the suffix overrides the agent's thinking default). Lower thinking costs less. The loop refuses a
-suffix that looks like a misspelled level (`:hgih`, `:medim`).
+letters-only suffix within two edits of a level, or a shortened level (`:hgih`, `:medim`, `:med`), and names the
+nearest level.
 
 Check the model before you start: the loop checks only the form of the id. An unknown id fails when each child
 starts, so every reviewer ends `failing` after `maxMissingInARow` rounds. Drop any `:level` suffix and look for the

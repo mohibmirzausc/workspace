@@ -43,7 +43,10 @@ function editDistance(a, b) {
 function thinkingTypo(model) {
   const suffix = /:([A-Za-z]+)$/.exec(model)?.[1]?.toLowerCase();
   if (!suffix || THINKING.includes(suffix)) return undefined;
-  return THINKING.find((level) => editDistance(suffix, level) <= 2);
+  const prefixed = THINKING.find((level) => level.startsWith(suffix) || suffix.startsWith(level));
+  if (prefixed && suffix.length >= 3) return prefixed;
+  const [nearest] = THINKING.map((level) => [editDistance(suffix, level), level]).sort((a, b) => a[0] - b[0]);
+  return nearest[0] <= 2 ? nearest[1] : undefined;
 }
 
 function checkModel(model, where) {

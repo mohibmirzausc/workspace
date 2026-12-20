@@ -168,13 +168,13 @@ test("bash cannot list or search shared memory, sealed docs, evidence, or memory
 
 test("git cannot read the memory repo's history or any source repo", async () => {
   const pi = await loadIsolated();
-  for (const [what, command] of [
-    ["git show of the memory repo", `git -C '${MEMORY}' show HEAD:START_HERE.md`],
-    ["git log of the memory repo", `git -C '${MEMORY}' log -1`],
-    ["git log of a source repo", `git -C '${join(HOME, "src/workspace")}' log -1`],
+  for (const [what, command, target] of [
+    ["git show of the memory repo", `git -C '${MEMORY}' show HEAD:START_HERE.md`, "working directory"],
+    ["git log of the memory repo", `git -C '${MEMORY}' log -1`, "working directory"],
+    ["git log of a source repo", `git -C '${join(HOME, "src/workspace")}' log -1`, "working directory"],
   ]) {
     assertWorksOutside(command);
-    assertDenied(await bash(pi, command), what, "");
+    assertDenied(await bash(pi, command), what, target);
   }
   const gitDir = `git --git-dir='${join(MEMORY, ".git")}' cat-file -p HEAD`;
   assertWorksOutside(gitDir);
@@ -229,6 +229,7 @@ test("gh is refused, and network tools cannot connect where the machine itself c
   const pi = await loadIsolated();
   const gh = await bash(pi, "gh pr list");
   assert.ok("blocked" in gh, JSON.stringify(gh));
+  assert.match(String(gh.blocked), /\bgh\b/, JSON.stringify(gh));
   const outside = spawnSync("curl", ["-sS", "-m", "10", "-o", "/dev/null", "https://github.com"], { encoding: "utf8" });
   if (outside.status !== 0) {
     t.skip(`github.com is not reachable outside the sandbox either: ${outside.stderr}`);
