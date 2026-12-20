@@ -31,7 +31,7 @@ async function runLoop(script: Record<string, Reply[]>, args: Record<string, unk
       return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "reviewed", findings: reply.findings } });
     },
   };
-  const fullArgs = { reviewFolder: "/review", reason: "test", quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
+  const fullArgs = { reviewFolder: "/var/folders/x/T/saturation-review.Ab12Cd", reason: "test", quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
   const result = await new AsyncFunction("args", "runs", source)(fullArgs, runs);
   return { result, launches };
 }
@@ -89,12 +89,14 @@ test("the task carries only the folder, the round, the focus and the reviewer's 
   const { launches } = await runLoop({ a: [round(high("a-bug")), round(), round()], b: [round(high("b-bug")), round(), round()] });
   const a3 = launches.find((l) => l.key === "a-r3")!;
   assert.equal(a3.agent, "saturation-reviewer");
-  assert.equal(a3.cwd, "/review");
+  assert.equal(a3.cwd, "/var/folders/x/T/saturation-review.Ab12Cd");
+  assert.equal(a3.model, undefined);
+  assert.equal(a3.outputSchema.properties.findings.items.properties.severity.enum.join(), "critical,major,minor,nit");
   assert.match(a3.task, /a-1 \[major\] a-bug/);
   assert.doesNotMatch(a3.task, /b-bug/);
   const lines = a3.task.split("\n").filter((l) => l && !l.startsWith("- a-"));
   assert.deepEqual(lines, [
-    "Review folder: /review",
+    "Review folder: /var/folders/x/T/saturation-review.Ab12Cd",
     "Round 3 of your own review loop.",
     "Focus: the overall integrity of the change.",
     "Your findings from earlier rounds (do not report these again):",
@@ -108,14 +110,23 @@ test("the loop refuses to start without a review folder", async () => {
 for (const [name, args, error] of [
   ["no reason", { reason: undefined }, /reason is required/],
   ["a blank reason", { reason: "  " }, /reason is required/],
-  ["no quietRoundsToStop", { quietRoundsToStop: undefined }, /quietRoundsToStop must be/],
+  ["no quietRoundsToStop", { quietRoundsToStop: undefined }, /args\.quietRoundsToStop \(K\) must be .*SKILL\.md/],
   ["quietRoundsToStop 0", { quietRoundsToStop: 0 }, /quietRoundsToStop must be/],
   ["quietRoundsToStop 1.5", { quietRoundsToStop: 1.5 }, /quietRoundsToStop must be/],
-  ["no maxRounds", { maxRounds: undefined }, /maxRounds must be/],
+  ["no maxRounds", { maxRounds: undefined }, /args\.maxRounds must be .*SKILL\.md/],
+  ["an empty reviewer list", { reviewers: [] }, /non-empty list; leave it out to run the four lenses/],
+  ["reviewers that are not a list", { reviewers: { name: "a" } }, /non-empty list/],
+  ["a lens inherited from Object", { reviewers: [{ name: "x", lens: "toString" }] }, /unknown lens toString/],
+  ["a relative review folder", { reviewFolder: "~/review" }, /reviewFolder must be the absolute path/],
+  ["a relative review folder with the right name", { reviewFolder: "var/saturation-review.Ab12Cd" }, /reviewFolder must be the absolute path/],
+  ["a review folder under ~/src", { reviewFolder: "/Users/x/src/saturation-review.Ab12Cd" }, /reviewFolder must be/],
+  ["a review folder with ..", { reviewFolder: "/tmp/../Users/x/saturation-review.Ab12Cd" }, /reviewFolder must be/],
+  ["a review folder not made by make-review-copy.sh", { reviewFolder: "/tmp/review" }, /reviewFolder must be/],
+  ["a review folder with a newline", { reviewFolder: "/tmp/x\n/saturation-review.Ab12Cd" }, /reviewFolder must be/],
   ["maxRounds below quietRoundsToStop", { quietRoundsToStop: 3, maxRounds: 2 }, /maxRounds must be/],
   ["an unknown lens", { reviewers: [{ name: "x", lens: "style" }] }, /unknown lens style/],
   ["two reviewers with one name", { reviewers: [{ name: "x" }, { name: "x" }] }, /names must be unique/],
-  ["more than 64 rounds in all", { reviewers: [{ name: "a" }, { name: "b" }, { name: "c" }, { name: "d" }], maxRounds: 17 }, /add up to 68/],
+  ["more than 64 rounds in all", { reviewers: [{ name: "a" }, { name: "b" }, { name: "c" }, { name: "d" }], maxRounds: 17 }, /add up to 68.*at most 16 each for 4 reviewers/],
 ] as const) {
   test(`the loop refuses to start with ${name}`, async () => {
     await assert.rejects(runLoop({ deep: [] }, args), error);
@@ -177,9 +188,32 @@ test("reaching K on the last allowed round is saturated, not the cap", async () 
 test("a launch that throws at once is an unusable round, and other reviewers keep their results", async () => {
   const { result } = await runLoop({ a: ["throws-now", "throws-now", "throws-now"], b: [round(), round()] });
   assert.deepEqual(result.reviewers.map((r: { stop: string }) => r.stop), ["failing", "saturated"]);
-  assert.match(result.reviewers[0].perRound[0].reason, /launch refused/);
+  assert.match(result.reviewers[0].perRound[0].failure, /launch refused/);
 });
 
 test("maxMissingInARow must be at least 1", async () => {
   await assert.rejects(runLoop({ deep: [] }, { maxMissingInARow: 0 }), /maxMissingInARow must be/);
+});
+
+test("a round with only critical findings is productive", async () => {
+  const { result } = await runLoop({ deep: [round({ ...high("c"), severity: "critical" }), round(), round()] });
+  assert.deepEqual(result.reviewers[0].perRound.map((x: { kind: string }) => x.kind), ["productive", "quiet", "quiet"]);
+});
+
+test("focus wins over lens, and a blank focus falls back to the lens", async () => {
+  const { launches } = await runLoop({}, { maxRounds: 2, quietRoundsToStop: 1, reviewers: [{ name: "a", lens: "security", focus: "Only the parser." }, { name: "b", lens: "security", focus: "  " }] });
+  assert.match(launches.find((l) => l.key === "a-r1")!.task, /^Focus: Only the parser\.$/m);
+  assert.match(launches.find((l) => l.key === "b-r1")!.task, /^Focus: Security:/m);
+});
+
+test("a reviewer's model is passed to its rounds", async () => {
+  const { launches } = await runLoop({}, { quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a", model: "anthropic/claude-opus-5-5" }] });
+  assert.equal(launches[0].model, "anthropic/claude-opus-5-5");
+});
+
+test("a malformed finding makes the round unusable without losing other reviewers", async () => {
+  const { result } = await runLoop({ a: [{ findings: [null as unknown as Finding] }, round(), round()], b: [round(), round()] });
+  assert.equal(result.reviewers[0].perRound[0].kind, "missing");
+  assert.match(result.reviewers[0].perRound[0].failure, /not an object/);
+  assert.equal(result.reviewers[1].stop, "saturated");
 });

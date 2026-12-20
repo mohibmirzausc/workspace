@@ -9,7 +9,13 @@ const HIGH = new Set(["critical", "major"]);
 const maxMissingInARow = args.maxMissingInARow ?? 3;
 const reviewFolder = args.reviewFolder;
 const reason = args.reason;
-const reviewers = (args.reviewers ?? Object.keys(LENSES).map((lens) => ({ name: lens, lens }))).map((r) => ({
+const REVIEW_FOLDER_NAME = /^saturation-review\.[A-Za-z0-9]{6}$/;
+const SHARED_PARTS = new Set(["src", ".pi", "memory", ".worktrees"]);
+const askedReviewers = args.reviewers ?? Object.keys(LENSES).map((lens) => ({ name: lens, lens }));
+if (!Array.isArray(askedReviewers) || askedReviewers.length === 0) {
+  throw new Error("args.reviewers must be a non-empty list; leave it out to run the four lenses");
+}
+const reviewers = askedReviewers.map((r) => ({
   ...r,
   quietRoundsToStop: r.quietRoundsToStop ?? args.quietRoundsToStop,
   maxRounds: r.maxRounds ?? args.maxRounds,
@@ -19,19 +25,36 @@ function isCount(n) {
   return Number.isInteger(n) && n >= 1;
 }
 
+function checkReviewFolder() {
+  if (typeof reviewFolder !== "string" || reviewFolder === "") throw new Error("args.reviewFolder is required: the folder make-review-copy.sh printed");
+  const parts = reviewFolder.split("/");
+  const isCopy =
+    reviewFolder.startsWith("/") &&
+    !/[\n\r]/.test(reviewFolder) &&
+    REVIEW_FOLDER_NAME.test(parts[parts.length - 1]) &&
+    !parts.some((part) => part === ".." || SHARED_PARTS.has(part));
+  if (!isCopy) throw new Error(`args.reviewFolder must be the absolute path make-review-copy.sh printed (…/saturation-review.XXXXXX, outside ~/src and ~/.pi); got ${JSON.stringify(reviewFolder)}`);
+}
+
 function checkArgs() {
-  if (!reviewFolder) throw new Error("args.reviewFolder is required");
+  checkReviewFolder();
   if (!isCount(maxMissingInARow)) throw new Error("maxMissingInARow must be a whole number of at least 1");
   if (typeof reason !== "string" || reason.trim() === "") throw new Error("args.reason is required: say why you chose quietRoundsToStop and maxRounds");
+  if (!isCount(args.quietRoundsToStop) && reviewers.some((r) => r.quietRoundsToStop === undefined)) {
+    throw new Error("args.quietRoundsToStop (K) must be a whole number of at least 1: set it and args.maxRounds for the run (SKILL.md has a table of starting values)");
+  }
+  if (!isCount(args.maxRounds) && reviewers.some((r) => r.maxRounds === undefined)) {
+    throw new Error("args.maxRounds must be a whole number of at least 1: set it and args.quietRoundsToStop for the run (SKILL.md has a table of starting values)");
+  }
   for (const r of reviewers) {
     if (!r.name) throw new Error("every reviewer needs a name");
-    if (r.lens !== undefined && !LENSES[r.lens]) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
+    if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
     if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
     if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
   }
   if (new Set(reviewers.map((r) => r.name)).size !== reviewers.length) throw new Error("reviewer names must be unique");
   const worst = reviewers.reduce((sum, r) => sum + r.maxRounds, 0);
-  if (worst > CHILD_LIMIT) throw new Error(`the reviewers' maxRounds add up to ${worst}; pi-subagents starts at most ${CHILD_LIMIT} children per workflow`);
+  if (worst > CHILD_LIMIT) throw new Error(`the reviewers' maxRounds add up to ${worst}; pi-subagents starts at most ${CHILD_LIMIT} children per workflow; lower maxRounds (at most ${Math.floor(CHILD_LIMIT / reviewers.length)} each for ${reviewers.length} reviewers) or pass fewer reviewers`);
 }
 
 checkArgs();
@@ -66,21 +89,35 @@ function earlierFindingsText(findings) {
     .join("\n");
 }
 
+function focusFor(reviewer) {
+  const focus = typeof reviewer.focus === "string" ? reviewer.focus.trim() : "";
+  if (focus) return focus;
+  if (reviewer.lens !== undefined) return LENSES[reviewer.lens];
+  return "the overall integrity of the change.";
+}
+
 function taskFor(reviewer, round, findings) {
   return [
     `Review folder: ${reviewFolder}`,
     `Round ${round} of your own review loop.`,
-    `Focus: ${reviewer.focus ?? LENSES[reviewer.lens] ?? "the overall integrity of the change."}`,
+    `Focus: ${focusFor(reviewer)}`,
     "",
     "Your findings from earlier rounds (do not report these again):",
     earlierFindingsText(findings),
   ].join("\n");
 }
 
+function isFinding(f) {
+  return f !== null && typeof f === "object" && typeof f.severity === "string";
+}
+
 function classify(result) {
   const out = result && result.ok ? result.structuredOutput : undefined;
   if (!out || out.status !== "reviewed" || !Array.isArray(out.findings)) {
-    return { kind: "missing", findings: [], high: 0, reason: out?.blockedReason ?? result?.error ?? "no structured output" };
+    return { kind: "missing", findings: [], high: 0, failure: out?.blockedReason ?? result?.error ?? "no structured output" };
+  }
+  if (!out.findings.every(isFinding)) {
+    return { kind: "missing", findings: [], high: 0, failure: "a finding is not an object with a severity" };
   }
   const high = out.findings.filter((f) => HIGH.has(f.severity)).length;
   return { kind: high === 0 ? "quiet" : "productive", findings: out.findings, high };
@@ -97,7 +134,7 @@ function nextState(reviewer, state, round, result, outcome) {
     newHigh: outcome.high,
     streakAfter: streak,
     runId: result?.runId,
-    reason: outcome.reason,
+    failure: outcome.failure,
   };
   return {
     round,
@@ -155,7 +192,7 @@ function loop(reviewer, state) {
     outputSchema,
   }).then(
     (result) => loop(reviewer, nextState(reviewer, state, round, result, classify(result))),
-    (error) => loop(reviewer, nextState(reviewer, state, round, undefined, { kind: "missing", findings: [], high: 0, reason: String(error?.message ?? error) })),
+    (error) => loop(reviewer, nextState(reviewer, state, round, undefined, { kind: "missing", findings: [], high: 0, failure: String(error?.message ?? error) })),
   );
 }
 

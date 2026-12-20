@@ -42,6 +42,31 @@ function makeCopy(f: ReturnType<typeof fixture>, env: Record<string, string> = {
   return r.stdout.trim();
 }
 
+function freshRepo() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "mrc-")));
+  const repo = join(root, "repo");
+  mkdirSync(repo, { recursive: true });
+  git(repo, "init", "-q", "-b", "main");
+  const change = join(root, "change.md");
+  writeFileSync(change, "# A change\n");
+  const tmp = join(root, "tmp");
+  mkdirSync(tmp);
+  return { root, repo, change, tmp };
+}
+
+function runCopy(f: { root: string; repo: string; change: string; tmp?: string }, base: string, head: string, extra: string[] = []) {
+  return spawnSync("bash", [script, f.repo, base, head, f.change, ...extra], {
+    encoding: "utf8",
+    env: { ...process.env, MEM_HOME: join(f.root, "no-memory"), ...(f.tmp ? { TMPDIR: f.tmp } : {}) },
+  });
+}
+
+function gitlinkCommit(repo: string, mode: string, path: string, sha: string) {
+  git(repo, "update-index", "--add", "--cacheinfo", `${mode},${sha},${path}`);
+  git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", path);
+  return git(repo, "rev-parse", "HEAD");
+}
+
 function everything(dir: string) {
   return execFileSync("bash", ["-c", 'cd "$1" && git -C tree log --all -p --format=%B; git -C tree reflog; find . -type f -not -path "./tree/.git/objects/*" -print0 | xargs -0 cat; git -C tree cat-file --batch-all-objects --batch', "_", dir], { encoding: "utf8", maxBuffer: 64 << 20 });
 }
@@ -141,3 +166,87 @@ for (const shared of ["src/x", ".pi/x", "memory/x", "SRC/x"]) {
     assert.deepEqual(readdirSync(join(home, shared.toLowerCase())), []);
   });
 }
+
+test("stdout holds only the folder, whatever the file names print", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { "-v": "v\n", "x\n/Users/x/src/workspace": "n\n", "old/deep/o.txt": "o\n", "a": "a\n" }, "base");
+  git(f.repo, "rm", "-q", "--", "-v", "x\n/Users/x/src/workspace", "old/deep/o.txt");
+  const head = commit(f.repo, { a: "a2\n" }, "head");
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^\/[^\n]*saturation-review\.[A-Za-z0-9]{6}\n$/);
+  const tree = join(r.stdout.trim(), "tree");
+  assert.equal(git(tree, "ls-tree", "-r", "--name-only", "pr-head"), "a");
+  assert.deepEqual(readdirSync(tree).sort(), [".git", "a"]);
+});
+
+test("a change that is empty once memory folders are left out is refused, and no folder is made", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { "src/a.ts": "a\n", "ledger/x.md": "x\n" }, "base");
+  const head = commit(f.repo, { "ledger/x.md": "y\n" }, "head");
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /the change is empty once .*ledger/);
+  assert.deepEqual(readdirSync(f.tmp), []);
+});
+
+test("an empty root commit as base and a head that deletes every file both work", () => {
+  const f = freshRepo();
+  git(f.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "root");
+  const root = git(f.repo, "rev-parse", "HEAD");
+  const added = commit(f.repo, { a: "a\n" }, "add");
+  const r1 = runCopy(f, root, added);
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(git(join(r1.stdout.trim(), "tree"), "ls-tree", "-r", "--name-only", "pr-head"), "a");
+  git(f.repo, "rm", "-q", "a");
+  git(f.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "gone");
+  const r2 = runCopy(f, added, git(f.repo, "rev-parse", "HEAD"));
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(git(join(r2.stdout.trim(), "tree"), "ls-tree", "-r", "--name-only", "pr-head"), "");
+});
+
+test("a submodule entry is refused, not silently dropped", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { a: "a\n" }, "base");
+  const head = gitlinkCommit(f.repo, "160000", "sub", base);
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /submodule entry/);
+});
+
+test("paths that differ only in letter case are refused", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { a: "a\n" }, "base");
+  const blob = execFileSync("git", ["-C", f.repo, "hash-object", "-w", "--stdin"], { input: "r\n", encoding: "utf8" }).trim();
+  git(f.repo, "update-index", "--add", "--cacheinfo", `100644,${blob},README`);
+  const head = gitlinkCommit(f.repo, "100644", "readme", blob);
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /differ only in letter case/);
+});
+
+test("the source repo's config, attributes and hooks change neither the copy nor the diff", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { "src/a.ts": "a\n" }, "base");
+  const head = commit(f.repo, { "src/a.ts": "b\n", ".gitattributes": "* filter=evil\n" }, "head");
+  for (const [k, v] of [["color.ui", "always"], ["diff.noprefix", "true"], ["diff.external", "/usr/bin/false"], ["core.autocrlf", "true"], ["filter.evil.smudge", "echo SMUDGED"], ["submodule.recurse", "true"]]) git(f.repo, "config", k, v);
+  const marker = join(f.root, "hook-ran");
+  writeFileSync(join(f.repo, ".git/hooks/post-checkout"), `#!/bin/sh\ntouch ${marker}\n`, { mode: 0o755 });
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 0, r.stderr);
+  const out = r.stdout.trim();
+  assert.equal(readFileSync(join(out, "tree/src/a.ts"), "utf8"), "b\n");
+  assert.match(readFileSync(join(out, "change.diff"), "utf8"), /^diff --git a\/\.gitattributes b\/\.gitattributes$/m);
+  assert.doesNotMatch(readFileSync(join(out, "change.diff"), "utf8"), /\x1b/);
+  assert.equal(existsSync(marker), false);
+});
+
+test("a base and head with no shared history are refused with a message", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { a: "a\n" }, "base");
+  git(f.repo, "checkout", "-q", "--orphan", "other");
+  const head = commit(f.repo, { b: "b\n" }, "orphan");
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /share no history/);
+});
