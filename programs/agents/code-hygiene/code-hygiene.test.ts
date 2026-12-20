@@ -1673,6 +1673,16 @@ describe("shell and Dockerfile linters", () => {
     assert.equal(r.lint, 0);
   });
 
+  it("an unreadable .shellcheckrc skips shellcheck with a note, and the other checks still run", needsLinters, () => {
+    const dir = repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile, ".shellcheckrc": "disable=SC2034\n" });
+    chmodSync(join(dir, ".shellcheckrc"), 0o000);
+    const r = runHygiene({ cwd: dir, env: withLinters() });
+    assert.deepEqual(r.errors, []);
+    assert.ok(r.notes.some((n) => /^shellcheck not checked: could not read \.shellcheckrc: EACCES/.test(n)), r.notes.join("\n"));
+    assert.deepEqual(lintNotes(r).map((n) => n.split(" [")[0]), ["lint: Dockerfile:2"]);
+    assert.equal(r.lint, 1);
+  });
+
   it(".code-hygiene.json can switch each linter off, and its ignore list skips folders", needsLinters, () => {
     const off = runHygiene({ cwd: repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile, ".code-hygiene.json": '{ "disable": ["shellcheck"] }\n' }), env: withLinters() });
     assert.deepEqual(lintNotes(off).map((n) => n.split(" [")[0]), ["lint: Dockerfile:2"]);
@@ -1689,6 +1699,60 @@ describe("shell and Dockerfile linters", () => {
     assert.equal(r.lint, undefined);
     const broken = runHygiene({ cwd: repo({ "Dockerfile": pipeDockerfile }), env: withLinters({ CODE_HYGIENE_HADOLINT: "/usr/bin/false" }) });
     assert.ok(broken.notes.some((n) => n.startsWith("hadolint not checked: ")), broken.notes.join("\n"));
+  });
+
+  const fakeShellcheck = (body: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "code-hygiene-fake-sc-"));
+    const bin = join(dir, "shellcheck");
+    writeFileSync(bin, `#!/bin/sh\n${body.replaceAll("$OUT", dir)}\n`);
+    chmodSync(bin, 0o755);
+    return { bin, dir };
+  };
+  const shellOnly = (bin: string, files: Record<string, string> = { "scripts/a.sh": unusedVar }) => runHygiene({ cwd: repo(files), env: { ...process.env, CODE_HYGIENE_SHELLCHECK: bin, CODE_HYGIENE_HADOLINT: "" } });
+  const noComments = `echo '{"comments":[]}'`;
+
+  it("refuses a relative tool path, so a linter is never looked up in the checked repo", () => {
+    const r = shellOnly("shellcheck");
+    assert.ok(r.notes.includes("shellcheck not checked: CODE_HYGIENE_SHELLCHECK is not set to an absolute path (the code-hygiene wrapper sets it)"), r.notes.join("\n"));
+    assert.equal(r.lint, undefined);
+  });
+
+  it("accepts shellcheck exit 1 (issues found), and says it was not checked for any other exit, with its first and last error lines", () => {
+    const found = shellOnly(fakeShellcheck(`echo '{"comments":[{"file":"scripts/a.sh","line":3,"code":2034,"level":"warning","message":"unused"}]}'; exit 1`).bin);
+    assert.equal(found.lint, 1);
+    const failed = shellOnly(fakeShellcheck("echo first >&2; echo middle >&2; echo last >&2; exit 3").bin);
+    assert.ok(failed.notes.includes("shellcheck not checked: shellcheck exited with 3: first ... last"), failed.notes.join("\n"));
+    assert.equal(failed.lint, undefined);
+  });
+
+  it("says it could not read a linter's output that is not JSON, and counts nothing", () => {
+    const r = shellOnly(fakeShellcheck("echo 'not json'").bin);
+    assert.ok(r.notes.some((n) => n.startsWith("shellcheck not checked: could not read shellcheck output: ")), r.notes.join("\n"));
+    assert.equal(r.lint, undefined);
+  });
+
+  it("shows the first 10 lint issues in full mode and counts the rest", () => {
+    const comments = Array.from({ length: 13 }, (_, i) => `{"file":"scripts/a.sh","line":${i + 1},"code":2034,"level":"warning","message":"m${i + 1}"}`).join(",");
+    const r = shellOnly(fakeShellcheck(`echo '{"comments":[${comments}]}'`).bin);
+    assert.equal(lintNotes(r).length, 10);
+    assert.ok(r.notes.includes("and 3 more lint issues; --json lists all"), r.notes.join("\n"));
+    assert.equal(r.details!.lint.length, 13);
+  });
+
+  it("drops indented external-sources and source-path lines from the repo's .shellcheckrc", () => {
+    const fake = fakeShellcheck(`for a; do case "$a" in --rcfile=*) cp "\${a#--rcfile=}" "$OUT/rc";; esac; done\n${noComments}`);
+    shellOnly(fake.bin, { "scripts/a.sh": unusedVar, ".shellcheckrc": "  external-sources=true\n\tsource-path=/\ndisable=SC2034\n" });
+    assert.equal(readFileSync(join(fake.dir, "rc"), "utf8").trim(), "disable=SC2034");
+  });
+
+  it("runs shellcheck on at most 100 files at a time", () => {
+    const fake = fakeShellcheck(`n=0; past=; for a; do [ -n "$past" ] && n=$((n+1)); [ "$a" = "--" ] && past=1; done; echo $n >> "$OUT/calls"\n${noComments}`);
+    const files = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`s/${i}.sh`, "#!/bin/sh\necho hi\n"]));
+    shellOnly(fake.bin, files(100));
+    assert.deepEqual(readFileSync(join(fake.dir, "calls"), "utf8").trim().split("\n"), ["100"]);
+    writeFileSync(join(fake.dir, "calls"), "");
+    shellOnly(fake.bin, files(101));
+    assert.deepEqual(readFileSync(join(fake.dir, "calls"), "utf8").trim().split("\n"), ["100", "1"]);
   });
 
   it("reports the count in the verdict, --json and the run log", needsLinters, () => {
