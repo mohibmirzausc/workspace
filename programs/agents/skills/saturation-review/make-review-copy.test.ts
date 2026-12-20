@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,7 +27,8 @@ function fixture(memoryHome?: string) {
   const repo = memoryHome ?? join(root, "repo");
   mkdirSync(repo, { recursive: true });
   git(repo, "init", "-q", "-b", "main");
-  const base = commit(repo, { "src/a.ts": "export const a = 1;\n", "ledger/x.md": "old ledger\n", "notes/keep.md": "keep\n" }, "base");
+  const base = commit(repo, { "src/a.ts": "export const a = 1;\n", "src/gone.ts": "export const g = 1;\n", "ledger/x.md": "old ledger\n", "notes/keep.md": "keep\n" }, "base");
+  git(repo, "rm", "-q", "src/gone.ts");
   const head = commit(repo, { "src/a.ts": "export const a = 2;\n", "src/b.ts": "export const b = 1;\n", "ledger/x.md": "pr ledger\n" }, "head");
   commit(repo, { "src/a.ts": `export const a = 3; // ${CANARY}\n`, "FIX.md": CANARY }, `fix: ${CANARY}`);
   const change = join(root, "change.md");
@@ -52,7 +53,10 @@ test("the copy holds head's files and only the base and head commits", () => {
   assert.equal(readFileSync(join(out, "tree/src/b.ts"), "utf8"), "export const b = 1;\n");
   assert.equal(git(join(out, "tree"), "rev-list", "--all", "--count"), "2");
   assert.deepEqual(git(join(out, "tree"), "tag").split("\n"), ["pr-base", "pr-head"]);
+  assert.equal(existsSync(join(out, "tree/src/gone.ts")), false);
+  assert.equal(git(join(out, "tree"), "status", "--porcelain", "--ignored"), "");
   assert.match(git(join(out, "tree"), "diff", "--stat", "pr-base", "pr-head"), /3 files changed/);
+  assert.match(git(join(out, "tree"), "diff", "--stat", "pr-base", "pr-head", "--", "src"), /3 files changed/);
   assert.equal(readFileSync(join(out, "CHANGE.md"), "utf8"), "# Change a to 2\n");
   assert.match(readFileSync(join(out, "change.diff"), "utf8"), /^\+export const a = 2;$/m);
 });
@@ -74,11 +78,49 @@ test("a copy of the memory repo leaves out the memory folders", () => {
   assert.doesNotMatch(everything(out), /ledger/);
 });
 
+test("a clone of the memory repo, found by its content, also leaves out the memory folders", () => {
+  const f = fixture();
+  writeFileSync(join(f.repo, "ASKS.md"), "asks\n");
+  const head = commit(f.repo, { "src/c.ts": "c\n" }, "asks");
+  const out = makeCopy({ ...f, head });
+  assert.equal(existsSync(join(out, "tree/ledger")), false);
+  assert.equal(existsSync(join(out, "tree/ASKS.md")), false);
+  assert.doesNotMatch(readFileSync(join(out, "change.diff"), "utf8"), /ledger|asks/);
+});
+
+test("the tree is head exactly, whatever .gitattributes and .gitignore say", () => {
+  const f = fixture();
+  const head = commit(
+    f.repo,
+    { ".gitattributes": "tests/ export-ignore\nv.txt export-subst\n", ".gitignore": "*.log\n", "tests/t.test.ts": "t\n", "v.txt": "ver $Format:%H %D$\n" },
+    "attributes",
+  );
+  writeFileSync(join(f.repo, "tracked.log"), "kept\n");
+  git(f.repo, "add", "-f", "tracked.log");
+  const head2 = commit(f.repo, {}, "tracked log");
+  const out = makeCopy({ ...f, head: head2 });
+  assert.equal(readFileSync(join(out, "tree/tests/t.test.ts"), "utf8"), "t\n");
+  assert.equal(readFileSync(join(out, "tree/v.txt"), "utf8"), "ver $Format:%H %D$\n");
+  assert.equal(readFileSync(join(out, "tree/tracked.log"), "utf8"), "kept\n");
+  assert.match(git(join(out, "tree"), "ls-tree", "-r", "--name-only", "pr-head"), /^tracked\.log$/m);
+  assert.notEqual(head, head2);
+});
+
+test("a base that already contains head is refused, not reviewed as empty", () => {
+  const f = fixture();
+  const r = spawnSync("bash", [script, f.repo, "main", f.head, f.change], { encoding: "utf8", env: { ...process.env, MEM_HOME: join(f.root, "no-memory") } });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /base already contains head/);
+});
+
 test("extra excluded paths are left out of the tree and the diff", () => {
   const f = fixture();
-  const out = makeCopy(f, {}, ["ledger"]);
-  assert.equal(existsSync(join(out, "tree/ledger")), false);
-  assert.doesNotMatch(readFileSync(join(out, "change.diff"), "utf8"), /ledger/);
+  writeFileSync(join(f.repo, "notes/new.md"), "new note\n");
+  const head = commit(f.repo, {}, "note");
+  const out = makeCopy({ ...f, head }, {}, ["notes"]);
+  assert.equal(existsSync(join(out, "tree/notes")), false);
+  assert.equal(existsSync(join(out, "tree/src/a.ts")), true);
+  assert.doesNotMatch(readFileSync(join(out, "change.diff"), "utf8"), /notes/);
 });
 
 test("the copy is made outside the shared trees", () => {
@@ -87,14 +129,15 @@ test("the copy is made outside the shared trees", () => {
   assert.ok(!out.startsWith(join(process.env.HOME!, ".pi")));
 });
 
-for (const shared of ["src/x", ".pi/x", "memory/x"]) {
-  test(`a temp folder inside ${shared.split("/")[0]} is refused`, () => {
+for (const shared of ["src/x", ".pi/x", "memory/x", "SRC/x"]) {
+  test(`a temp folder inside ${shared.split("/")[0]} is refused and nothing is left there`, () => {
     const f = fixture();
     const home = join(f.root, "home");
     const tmp = join(home, shared);
-    mkdirSync(tmp, { recursive: true });
+    mkdirSync(join(home, shared.toLowerCase()), { recursive: true });
     const r = spawnSync("bash", [script, f.repo, f.base, f.head, f.change], { encoding: "utf8", env: { ...process.env, HOME: home, TMPDIR: tmp, MEM_HOME: join(home, "memory") } });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /refusing review folder inside a shared tree/);
+    assert.deepEqual(readdirSync(join(home, shared.toLowerCase())), []);
   });
 }

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 type Finding = { title: string; severity: string; location: string; issue: string; evidence: string };
-type Reply = { findings: Finding[] } | "missing" | "throws" | "blocked";
+type Reply = { findings: Finding[] } | "missing" | "throws" | "blocked" | "throws-now";
 type Launch = { key: string; agent: string; cwd: string; task: string };
 
 const source = readFileSync(join(import.meta.dirname, "saturation-loop.js"), "utf8");
@@ -25,12 +25,13 @@ async function runLoop(script: Record<string, Reply[]>, args: Record<string, unk
       cursor[name] = i + 1;
       const reply = script[name]?.[i] ?? round();
       if (reply === "throws") return Promise.reject(new Error("child died"));
+      if (reply === "throws-now") throw new Error("launch refused");
       if (reply === "missing") return Promise.resolve({ ok: false, runId: key, error: "no output" });
       if (reply === "blocked") return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "blocked", findings: [], blockedReason: "no folder" } });
       return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "reviewed", findings: reply.findings } });
     },
   };
-  const fullArgs = { reviewFolder: "/review", reviewers: Object.keys(script).map((name) => ({ name })), ...args };
+  const fullArgs = { reviewFolder: "/review", reason: "test", quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
   const result = await new AsyncFunction("args", "runs", source)(fullArgs, runs);
   return { result, launches };
 }
@@ -102,4 +103,83 @@ test("the task carries only the folder, the round, the focus and the reviewer's 
 
 test("the loop refuses to start without a review folder", async () => {
   await assert.rejects(runLoop({ deep: [] }, { reviewFolder: undefined }), /reviewFolder is required/);
+});
+
+for (const [name, args, error] of [
+  ["no reason", { reason: undefined }, /reason is required/],
+  ["a blank reason", { reason: "  " }, /reason is required/],
+  ["no quietRoundsToStop", { quietRoundsToStop: undefined }, /quietRoundsToStop must be/],
+  ["quietRoundsToStop 0", { quietRoundsToStop: 0 }, /quietRoundsToStop must be/],
+  ["quietRoundsToStop 1.5", { quietRoundsToStop: 1.5 }, /quietRoundsToStop must be/],
+  ["no maxRounds", { maxRounds: undefined }, /maxRounds must be/],
+  ["maxRounds below quietRoundsToStop", { quietRoundsToStop: 3, maxRounds: 2 }, /maxRounds must be/],
+  ["an unknown lens", { reviewers: [{ name: "x", lens: "style" }] }, /unknown lens style/],
+  ["two reviewers with one name", { reviewers: [{ name: "x" }, { name: "x" }] }, /names must be unique/],
+  ["more than 64 rounds in all", { reviewers: [{ name: "a" }, { name: "b" }, { name: "c" }, { name: "d" }], maxRounds: 17 }, /add up to 68/],
+] as const) {
+  test(`the loop refuses to start with ${name}`, async () => {
+    await assert.rejects(runLoop({ deep: [] }, args), error);
+  });
+}
+
+test("64 rounds in all is allowed", async () => {
+  const { result } = await runLoop({ a: [], b: [], c: [], d: [] }, { maxRounds: 16, reviewers: ["a", "b", "c", "d"].map((name) => ({ name })) });
+  assert.equal(result.reviewers.length, 4);
+});
+
+test("each reviewer may choose its own K and round cap", async () => {
+  const { result } = await runLoop(
+    { a: [round(), round(), round()], b: [round(high()), round(high("y")), round(high("z"))] },
+    { reviewers: [{ name: "a", quietRoundsToStop: 3 }, { name: "b", maxRounds: 2 }] },
+  );
+  assert.deepEqual(result.reviewers.map((r: { stop: string; rounds: number }) => [r.stop, r.rounds]), [["saturated", 3], ["cap", 2]]);
+  assert.equal(result.reason, "test");
+});
+
+test("with no reviewers named, the four lenses each loop on their own", async () => {
+  const { result, launches } = await runLoop({}, { reviewers: undefined, maxRounds: 16 });
+  assert.deepEqual(result.reviewers.map((r: { reviewer: string; lens: string }) => [r.reviewer, r.lens]), [
+    ["logic", "logic"],
+    ["security", "security"],
+    ["bugs", "bugs"],
+    ["agent-use", "agent-use"],
+  ]);
+  assert.match(launches.find((l) => l.key === "security-r1")!.task, /^Focus: Security:/m);
+  assert.match(launches.find((l) => l.key === "agent-use-r1")!.task, /^Focus: Agent ease of use:/m);
+});
+
+test("the failing stop needs unusable rounds in a row", async () => {
+  const { result } = await runLoop({ deep: ["missing", round(high()), "missing", "missing", round(), round()] });
+  assert.equal(result.reviewers[0].stop, "saturated");
+  assert.equal(result.reviewers[0].rounds, 6);
+});
+
+test("finding ids keep counting across rounds", async () => {
+  const { result } = await runLoop({ deep: [round(high("a"), low("b")), round(high("c")), round(), round()] });
+  assert.deepEqual(result.reviewers[0].findings.map((f: { id: string; round: number }) => [f.id, f.round]), [["deep-1", 1], ["deep-2", 1], ["deep-3", 2]]);
+});
+
+test("only high findings after the first quiet round count as late", async () => {
+  const { result } = await runLoop({ deep: [round(high("early")), round(), round(low("late minor"), high("late")), round(), round()] });
+  assert.deepEqual(result.reviewers[0].highAfterFirstQuiet, ["deep-3"]);
+});
+
+test("earlier findings in the task carry their location and issue", async () => {
+  const { launches } = await runLoop({ deep: [round(high("x")), round(), round()] });
+  assert.match(launches.find((l) => l.key === "deep-r2")!.task, /^- deep-1 \[major\] x \(a\.ts:1\): breaks$/m);
+});
+
+test("reaching K on the last allowed round is saturated, not the cap", async () => {
+  const { result } = await runLoop({ deep: [round(high()), round(), round()] }, { maxRounds: 3 });
+  assert.equal(result.reviewers[0].stop, "saturated");
+});
+
+test("a launch that throws at once is an unusable round, and other reviewers keep their results", async () => {
+  const { result } = await runLoop({ a: ["throws-now", "throws-now", "throws-now"], b: [round(), round()] });
+  assert.deepEqual(result.reviewers.map((r: { stop: string }) => r.stop), ["failing", "saturated"]);
+  assert.match(result.reviewers[0].perRound[0].reason, /launch refused/);
+});
+
+test("maxMissingInARow must be at least 1", async () => {
+  await assert.rejects(runLoop({ deep: [] }, { maxMissingInARow: 0 }), /maxMissingInARow must be/);
 });

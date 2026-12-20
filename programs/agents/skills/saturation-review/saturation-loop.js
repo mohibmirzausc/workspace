@@ -1,11 +1,40 @@
-const quietRoundsToStop = args.quietRoundsToStop ?? 2;
-const maxRounds = args.maxRounds ?? 20;
+const LENSES = {
+  logic: "Logic and completeness: does the change do all that CHANGE.md says, at every edge? Look for missing cases, wrong conditions, unhandled states, and missing or weak tests for core behaviour.",
+  security: "Security: injection, path and symlink tricks, leaked secrets, unsafe defaults, sandbox or privilege escapes, and data that crosses a trust boundary without a check.",
+  bugs: "Bug hunt: look anywhere in the changed code for any bug, with no fixed checklist. Try odd inputs, error paths, races and small probes.",
+  "agent-use": "Agent ease of use: AI agents will use this change (commands, tools, prompts, docs, error messages, output). Find what would make an agent misuse it, get stuck, or misread a result: unclear names or docs, silent failures, errors that do not say what to do next. A major finding here is one that would likely make an agent do the wrong thing.",
+};
+const CHILD_LIMIT = 64;
+const HIGH = new Set(["critical", "major"]);
 const maxMissingInARow = args.maxMissingInARow ?? 3;
 const reviewFolder = args.reviewFolder;
-const reviewers = args.reviewers ?? [{ name: "deep" }];
-const HIGH = new Set(["critical", "major"]);
+const reason = args.reason;
+const reviewers = (args.reviewers ?? Object.keys(LENSES).map((lens) => ({ name: lens, lens }))).map((r) => ({
+  ...r,
+  quietRoundsToStop: r.quietRoundsToStop ?? args.quietRoundsToStop,
+  maxRounds: r.maxRounds ?? args.maxRounds,
+}));
 
-if (!reviewFolder) throw new Error("args.reviewFolder is required");
+function isCount(n) {
+  return Number.isInteger(n) && n >= 1;
+}
+
+function checkArgs() {
+  if (!reviewFolder) throw new Error("args.reviewFolder is required");
+  if (!isCount(maxMissingInARow)) throw new Error("maxMissingInARow must be a whole number of at least 1");
+  if (typeof reason !== "string" || reason.trim() === "") throw new Error("args.reason is required: say why you chose quietRoundsToStop and maxRounds");
+  for (const r of reviewers) {
+    if (!r.name) throw new Error("every reviewer needs a name");
+    if (r.lens !== undefined && !LENSES[r.lens]) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
+    if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
+    if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
+  }
+  if (new Set(reviewers.map((r) => r.name)).size !== reviewers.length) throw new Error("reviewer names must be unique");
+  const worst = reviewers.reduce((sum, r) => sum + r.maxRounds, 0);
+  if (worst > CHILD_LIMIT) throw new Error(`the reviewers' maxRounds add up to ${worst}; pi-subagents starts at most ${CHILD_LIMIT} children per workflow`);
+}
+
+checkArgs();
 
 const findingSchema = {
   type: "object",
@@ -41,7 +70,7 @@ function taskFor(reviewer, round, findings) {
   return [
     `Review folder: ${reviewFolder}`,
     `Round ${round} of your own review loop.`,
-    reviewer.focus ? `Focus: ${reviewer.focus}` : "Focus: the overall integrity of the change.",
+    `Focus: ${reviewer.focus ?? LENSES[reviewer.lens] ?? "the overall integrity of the change."}`,
     "",
     "Your findings from earlier rounds (do not report these again):",
     earlierFindingsText(findings),
@@ -79,21 +108,24 @@ function nextState(reviewer, state, round, result, outcome) {
   };
 }
 
-function stopReason(state) {
-  if (state.streak >= quietRoundsToStop) return "saturated";
+function stopReason(reviewer, state) {
+  if (state.streak >= reviewer.quietRoundsToStop) return "saturated";
   if (state.missingInARow >= maxMissingInARow) return "failing";
-  if (state.round >= maxRounds) return "cap";
+  if (state.round >= reviewer.maxRounds) return "cap";
   return undefined;
 }
 
-function summary(reviewer, state, reason) {
+function summary(reviewer, state, stop) {
   const firstQuiet = state.rounds.find((r) => r.kind === "quiet");
   const lateHigh = firstQuiet
     ? state.findings.filter((f) => f.round > firstQuiet.round && HIGH.has(f.severity)).map((f) => f.id)
     : [];
   return {
     reviewer: reviewer.name,
-    stop: reason,
+    lens: reviewer.lens ?? null,
+    quietRoundsToStop: reviewer.quietRoundsToStop,
+    maxRounds: reviewer.maxRounds,
+    stop,
     rounds: state.round,
     firstQuietRound: firstQuiet ? firstQuiet.round : null,
     highAfterFirstQuiet: lateHigh,
@@ -102,25 +134,31 @@ function summary(reviewer, state, reason) {
   };
 }
 
+function launch(key, spec) {
+  try {
+    return Promise.resolve(runs.run(key, spec));
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
 function loop(reviewer, state) {
-  const reason = stopReason(state);
-  if (reason) return summary(reviewer, state, reason);
+  const stop = stopReason(reviewer, state);
+  if (stop) return summary(reviewer, state, stop);
   const round = state.round + 1;
-  return runs
-    .run(`${reviewer.name}-r${round}`, {
-      agent: "saturation-reviewer",
-      label: `${reviewer.name} round ${round}`,
-      cwd: reviewFolder,
-      model: reviewer.model,
-      task: taskFor(reviewer, round, state.findings),
-      outputSchema,
-    })
-    .then(
-      (result) => loop(reviewer, nextState(reviewer, state, round, result, classify(result))),
-      (error) => loop(reviewer, nextState(reviewer, state, round, undefined, { kind: "missing", findings: [], high: 0, reason: String(error?.message ?? error) })),
-    );
+  return launch(`${reviewer.name}-r${round}`, {
+    agent: "saturation-reviewer",
+    label: `${reviewer.name} round ${round}`,
+    cwd: reviewFolder,
+    model: reviewer.model,
+    task: taskFor(reviewer, round, state.findings),
+    outputSchema,
+  }).then(
+    (result) => loop(reviewer, nextState(reviewer, state, round, result, classify(result))),
+    (error) => loop(reviewer, nextState(reviewer, state, round, undefined, { kind: "missing", findings: [], high: 0, reason: String(error?.message ?? error) })),
+  );
 }
 
 const start = { round: 0, streak: 0, missingInARow: 0, findings: [], rounds: [] };
 const results = await Promise.all(reviewers.map((reviewer) => loop(reviewer, start)));
-return { quietRoundsToStop, maxRounds, reviewFolder, reviewers: results };
+return { reason, reviewFolder, reviewers: results };
