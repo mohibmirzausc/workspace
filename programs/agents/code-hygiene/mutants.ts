@@ -12,7 +12,8 @@ export type StrykerMutant = { id: string; mutatorName: string; replacement?: str
 export type StrykerReport = { files: Record<string, { source: string; mutants: StrykerMutant[] }> };
 export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean; target: { line: number; endLine?: number; column?: number; span?: string; above?: string; copies?: number; twins?: number; text: string; original: string; replacement: string } };
 export type KillCheck = { line: number; status: string; testRuns: number };
-export type MutantSummary = { tested: number; killed: number; survived: number; ignored: number; byMutator: Record<string, { killed: number; survived: number }>; ignoredByRule: Record<string, number>; shown: number; hiddenByFile: Record<string, number>; seconds?: number; estimateSeconds?: number; notTested?: Record<string, number> };
+export type FileCounts = { tested: number; killed: number; survived: number; ignored: number };
+export type MutantSummary = FileCounts & { byFile: Record<string, FileCounts>; byMutator: Record<string, { killed: number; survived: number }>; ignoredByRule: Record<string, number>; shown: number; hiddenByFile: Record<string, number>; seconds?: number; estimateSeconds?: number; notTested?: Record<string, number> };
 export type MutantReport = { errors: string[]; notes: string[]; shown: Shown[]; summary?: MutantSummary };
 export type MutantRun = { root: string; ranges: Ranges; skip: (file: string) => boolean; env: NodeJS.ProcessEnv; config: MutantConfig; stateDir: string };
 
@@ -114,9 +115,10 @@ function mutantId(file: string, lineText: string, m: StrykerMutant, original: st
 
 type Line = { line: number; live: StrykerMutant[]; total: number };
 
-function count(summary: MutantSummary, byLine: Map<number, Line>, m: StrykerMutant) {
+function count(summary: MutantSummary, inFile: FileCounts, byLine: Map<number, Line>, m: StrykerMutant) {
   if (m.status === "Ignored") {
     summary.ignored++;
+    inFile.ignored++;
     const rule = (m.statusReason ?? "").split(":")[0] || "unknown";
     summary.ignoredByRule[rule] = (summary.ignoredByRule[rule] ?? 0) + 1;
     return;
@@ -124,12 +126,15 @@ function count(summary: MutantSummary, byLine: Map<number, Line>, m: StrykerMuta
   const caught = CAUGHT.has(m.status);
   if (!caught && !LIVE.has(m.status)) return;
   summary.tested++;
+  inFile.tested++;
   const per = (summary.byMutator[m.mutatorName] ??= { killed: 0, survived: 0 });
   if (caught) {
     summary.killed++;
+    inFile.killed++;
     per.killed++;
   } else {
     summary.survived++;
+    inFile.survived++;
     per.survived++;
   }
   const line = m.location.start.line;
@@ -187,14 +192,16 @@ function groupLines(byLine: Map<number, Line>, spans: [number, number][] | undef
 }
 
 export function summarize(report: StrykerReport, root: string, ranges?: Ranges): { shown: Shown[]; summary: MutantSummary } {
-  const summary: MutantSummary = { tested: 0, killed: 0, survived: 0, ignored: 0, byMutator: {}, ignoredByRule: {}, shown: 0, hiddenByFile: {} };
+  const summary: MutantSummary = { tested: 0, killed: 0, survived: 0, ignored: 0, byFile: {}, byMutator: {}, ignoredByRule: {}, shown: 0, hiddenByFile: {} };
   const shown: Shown[] = [];
   for (const [name, data] of Object.entries(report.files ?? {})) {
     const file = isAbsolute(name) ? relative(root, name) : name;
     if (ranges && !ranges.has(file)) continue;
     const lines = data.source.split("\n");
     const byLine = new Map<number, Line>();
-    for (const m of data.mutants) count(summary, byLine, m);
+    const counts: FileCounts = { tested: 0, killed: 0, survived: 0, ignored: 0 };
+    for (const m of data.mutants) count(summary, counts, byLine, m);
+    if (counts.tested || counts.ignored) summary.byFile[file] = counts;
     const inFile = groupLines(byLine, ranges?.get(file)).map((group) => shownFor(file, lines, group));
     const kept = [...inFile].sort((a, b) => rank(a.mutator) - rank(b.mutator) || a.start - b.start).slice(0, SHOWN_PER_FILE);
     if (inFile.length > kept.length) summary.hiddenByFile[file] = inFile.length - kept.length;
