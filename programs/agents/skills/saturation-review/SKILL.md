@@ -87,9 +87,27 @@ It refuses, with exit 1 and a message, when:
 The folder stays after the run. It is in the system temp folder, which macOS clears; delete it yourself only if you
 must.
 
-## 3. Choose K and maxRounds
+## 3. Choose the model, K and maxRounds
 
-You choose them for each run and say why in `reason`. There is no default: the loop refuses to start without them.
+You choose all three for each run and say why in `reason`. There is no default: the loop refuses to start without
+them.
+
+### The model
+
+`model` is the reviewers' model as `provider/id`, with an optional thinking level after a colon
+(`anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5:low`). `pi --list-models` lists the models. Every round
+of every reviewer is one child on this model, so the model sets most of the run's cost. Without `model`, the children
+would run on your own session's model, which is often the most expensive one; the loop refuses that.
+
+- Start with a cheaper model than your own, such as `anthropic/claude-sonnet-5-5`.
+- Use a small model, such as `anthropic/claude-haiku-5-5`, for a small, low-risk change or a narrow `focus`.
+- Use the most capable model only when you can say why in `reason`, for example a sandbox or auth change.
+
+A reviewer may set its own `model`, which wins over the run's: for example a capable model for `security` and a
+small one for `agent-use`. When every reviewer has its own `model`, the run's `model` is optional.
+
+### K and maxRounds
+
 The pilot measures how well these choices work; until it reports, use these starting points:
 
 | Situation | K | maxRounds |
@@ -114,9 +132,10 @@ subagent({
   args: {
     reviewFolder: "<the folder make-review-copy.sh printed>",
     readToken: "<the content of READ-TOKEN in that folder>",
+    model: "anthropic/claude-sonnet-5-5",
     quietRoundsToStop: 2,
     maxRounds: 8,
-    reason: "normal change: 300 lines in one module, no security surface",
+    reason: "normal change: 300 lines in one module, no security surface; Sonnet is enough for it",
   },
 });
 ```
@@ -148,10 +167,10 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
 
 ```text
 {
-  reason,                      why you chose K and maxRounds
+  reason,                      why you chose the model, K and maxRounds
   reviewFolder,
   reviewers: [{
-    reviewer, lens, quietRoundsToStop, maxRounds,
+    reviewer, lens, model, quietRoundsToStop, maxRounds,
     stop,                      "saturated" | "failing" | "cap"
     rounds,                    rounds run
     missingRounds,             rounds with no usable result, in a row or not

@@ -24,7 +24,10 @@ const reviewers = askedReviewers.map((r) => ({
   ...r,
   quietRoundsToStop: r.quietRoundsToStop ?? args.quietRoundsToStop,
   maxRounds: r.maxRounds ?? args.maxRounds,
+  model: r.model ?? args.model,
 }));
+
+const MODEL = /^[a-z0-9-]+\/[A-Za-z0-9._-]+(:(off|minimal|low|medium|high|xhigh|max))?$/;
 
 function isCount(n) {
   return Number.isInteger(n) && n >= 1;
@@ -47,7 +50,7 @@ function checkArgs() {
     throw new Error("args.readToken is required: the content of READ-TOKEN in the review folder (cat <reviewFolder>/READ-TOKEN)");
   }
   if (!isCount(maxMissingInARow)) throw new Error("maxMissingInARow must be a whole number of at least 1");
-  if (typeof reason !== "string" || reason.trim() === "") throw new Error("args.reason is required: say why you chose quietRoundsToStop and maxRounds");
+  if (typeof reason !== "string" || reason.trim() === "") throw new Error("args.reason is required: say why you chose the model, quietRoundsToStop and maxRounds");
   const runK = args.quietRoundsToStop !== undefined || reviewers.some((r) => r.quietRoundsToStop === undefined);
   if (runK && !isCount(args.quietRoundsToStop)) {
     throw new Error("args.quietRoundsToStop (K) must be a whole number of at least 1: set it and args.maxRounds for the run (SKILL.md has a table of starting values)");
@@ -56,8 +59,13 @@ function checkArgs() {
   if (runCap && !isCount(args.maxRounds)) {
     throw new Error("args.maxRounds must be a whole number of at least 1: set it and args.quietRoundsToStop for the run (SKILL.md has a table of starting values)");
   }
+  const runModel = args.model !== undefined || reviewers.some((r) => r.model === undefined);
+  if (runModel && (typeof args.model !== "string" || !MODEL.test(args.model))) {
+    throw new Error('args.model is required: the reviewers\' model as provider/id with an optional :thinking level, such as "anthropic/claude-sonnet-5-5" (`pi --list-models` lists them; SKILL.md says how to choose)');
+  }
   for (const r of reviewers) {
     if (typeof r.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(r.name)) throw new Error("every reviewer needs a name made of letters, digits, - or _");
+    if (typeof r.model !== "string" || !MODEL.test(r.model)) throw new Error(`reviewer ${r.name}: model must be provider/id with an optional :thinking level, such as "anthropic/claude-haiku-5-5"`);
     if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
     if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
     if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
@@ -174,6 +182,7 @@ function summary(reviewer, state, stop) {
   return {
     reviewer: reviewer.name,
     lens: reviewer.lens ?? null,
+    model: reviewer.model,
     quietRoundsToStop: reviewer.quietRoundsToStop,
     maxRounds: reviewer.maxRounds,
     stop,
