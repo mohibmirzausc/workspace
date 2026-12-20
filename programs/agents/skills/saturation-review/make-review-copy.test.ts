@@ -222,9 +222,29 @@ test("paths that differ only in letter case are refused", () => {
   const head = gitlinkCommit(f.repo, "100644", "readme", blob);
   const r = runCopy(f, base, head);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /the copy of head \([0-9a-f]+\) differs from the commit: paths that differ only in letter case/);
-  assert.match(r.stderr, /^< (README|readme)$/m);
-  assert.match(r.stderr, /pass one name of each clashing pair as an excluded path/);
+  assert.match(r.stderr, /the copy of head \([0-9a-f]+\) differs from the commit: these paths differ only in letter case/);
+  assert.match(r.stderr, /^README  readme$/m);
+  assert.match(r.stderr, /pass one name of each clashing group as an excluded path, exactly as printed above/);
+  const again = runCopy(f, base, head, ["readme"]);
+  assert.equal(again.status, 0, again.stderr);
+});
+
+test("paths that differ only in Unicode form are listed as written, and the printed name works as an excluded path", () => {
+  const f = freshRepo();
+  const base = commit(f.repo, { a: "a\n" }, "base");
+  const blob = execFileSync("git", ["-C", f.repo, "hash-object", "-w", "--stdin"], { input: "c\n", encoding: "utf8" }).trim();
+  const nfc = "docs/caf\u00e9.md";
+  const nfd = "docs/cafe\u0301.md";
+  git(f.repo, "config", "core.precomposeunicode", "false");
+  git(f.repo, "update-index", "--add", "--cacheinfo", `100644,${blob},${nfc}`);
+  const head = gitlinkCommit(f.repo, "100644", nfd, blob);
+  assert.equal(git(f.repo, "ls-tree", "-r", "--name-only", "-z", head).split("\0").filter((p) => p.startsWith("docs/")).length, 2);
+  const r = runCopy(f, base, head);
+  assert.equal(r.status, 1);
+  const line = r.stderr.split("\n").find((l) => l.startsWith("docs/"))!;
+  assert.deepEqual(line.split("  ").sort(), [nfd, nfc].sort());
+  const again = runCopy(f, base, head, [line.split("  ")[0]]);
+  assert.equal(again.status, 0, again.stderr);
 });
 
 test("a temp folder with a part the loop refuses, outside home, is refused", () => {

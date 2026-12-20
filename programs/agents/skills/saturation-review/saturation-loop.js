@@ -28,6 +28,28 @@ const reviewers = askedReviewers.map((r) => ({
 }));
 
 const MODEL = /^[a-z0-9_-]+\/[A-Za-z0-9._-]+(?:[/:][A-Za-z0-9._-]+)*$/;
+const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+function editDistance(a, b) {
+  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+
+function thinkingTypo(model) {
+  const suffix = /:([A-Za-z]+)$/.exec(model)?.[1]?.toLowerCase();
+  if (!suffix || THINKING.includes(suffix)) return undefined;
+  return THINKING.find((level) => editDistance(suffix, level) <= 2);
+}
+
+function checkModel(model, where) {
+  const near = thinkingTypo(model);
+  if (near) throw new Error(`${where}: ${model} ends in an unknown thinking level; did you mean :${near}? Levels: ${THINKING.join(", ")}`);
+}
 
 function isCount(n) {
   return Number.isInteger(n) && n >= 1;
@@ -63,9 +85,11 @@ function checkArgs() {
   if (runModel && (typeof args.model !== "string" || !MODEL.test(args.model))) {
     throw new Error('args.model is required: the reviewers\' model as provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-sonnet-5-5" (`pi --list-models` lists them; SKILL.md says how to choose)');
   }
+  if (runModel) checkModel(args.model, "args.model");
   for (const r of reviewers) {
     if (typeof r.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(r.name)) throw new Error("every reviewer needs a name made of letters, digits, - or _");
     if (typeof r.model !== "string" || !MODEL.test(r.model)) throw new Error(`reviewer ${r.name}: model must be provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-haiku-5-5"`);
+    checkModel(r.model, `reviewer ${r.name}`);
     if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
     if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
     if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
@@ -95,10 +119,14 @@ const outputSchema = {
   required: ["status", "readToken", "findings"],
   properties: {
     status: { type: "string", enum: ["reviewed", "blocked"] },
-    readToken: { type: "string" },
+    readToken: { type: "string", description: "the 16 hex digits in R/READ-TOKEN (cat R/READ-TOKEN)" },
     blockedReason: { type: "string" },
     findings: { type: "array", items: findingSchema },
   },
+  anyOf: [
+    { properties: { status: { const: "blocked" } } },
+    { properties: { readToken: { type: "string", pattern: "^\\s*[0-9a-fA-F]{16}\\s*$" } } },
+  ],
 };
 
 function earlierFindingsText(findings) {
@@ -120,6 +148,7 @@ function taskFor(reviewer, round, findings) {
     `Review folder: ${reviewFolder}`,
     `Round ${round} of your own review loop.`,
     `Focus: ${focusFor(reviewer)}`,
+    `Read ${reviewFolder}/READ-TOKEN in this round, and return its 16 hex digits as readToken.`,
     "",
     "Your findings from earlier rounds (do not report these again):",
     earlierFindingsText(findings),

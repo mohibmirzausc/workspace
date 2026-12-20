@@ -102,8 +102,18 @@ test("the task carries only the folder, the round, the focus and the reviewer's 
     "Review folder: /var/folders/x/T/saturation-review.Ab12Cd",
     "Round 3 of your own review loop.",
     "Focus: the overall integrity of the change.",
+    "Read /var/folders/x/T/saturation-review.Ab12Cd/READ-TOKEN in this round, and return its 16 hex digits as readToken.",
     "Your findings from earlier rounds (do not report these again):",
   ]);
+});
+
+test("the output schema refuses a reviewed round without a 16-hex token, so the child is told to read it", async () => {
+  const { launches } = await runLoop({ a: [round()] }, { maxRounds: 1, quietRoundsToStop: 1 });
+  const schema = launches[0].outputSchema as unknown as { anyOf: { properties: Record<string, { const?: string; pattern?: string }> }[] };
+  const pattern = new RegExp(schema.anyOf[1].properties.readToken.pattern!);
+  assert.equal(schema.anyOf[0].properties.status.const, "blocked");
+  for (const ok of [TOKEN, ` ${TOKEN.toUpperCase()}\n`]) assert.ok(pattern.test(ok), ok);
+  for (const bad of ["", "nope", `${TOKEN}0`, TOKEN.slice(1)]) assert.ok(!pattern.test(bad), bad);
 });
 
 test("the loop refuses to start without a review folder", async () => {
@@ -138,6 +148,9 @@ for (const [name, args, error] of [
   ["a model with a space", { model: "anthropic/claude sonnet" }, /args\.model is required/],
   ["a model with an empty id", { model: "anthropic/" }, /args\.model is required/],
   ["a model with a trailing colon", { model: "anthropic/claude-sonnet-5-5:" }, /args\.model is required/],
+  ["a misspelled thinking level", { model: "anthropic/claude-sonnet-5-5:hgih" }, /args\.model: .*unknown thinking level; did you mean :high\?/],
+  ["a thinking level that is not one", { model: "anthropic/claude-sonnet-5-5:huge" }, /did you mean :high\?/],
+  ["a reviewer model with a misspelled level", { reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5:medim" }] }, /reviewer a: .*did you mean :medium\?/],
   ["a run model given but not valid while every reviewer has one", { model: "x", reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5" }] }, /args\.model is required/],
   ["a reviewer model that is not valid", { reviewers: [{ name: "a", model: "haiku" }] }, /reviewer a: model must be provider\/id/],
   ["a review folder with a newline", { reviewFolder: "/tmp/x\n/saturation-review.Ab12Cd" }, /reviewFolder must be/],
@@ -262,7 +275,7 @@ test("a token with spaces or capitals still counts, and a wrong token keeps the 
   assert.deepEqual(r.findings.map((f: Finding) => f.title), ["bug"]);
 });
 
-for (const model of ["openrouter/anthropic/claude-sonnet-4", "openrouter/meta-llama/llama-3:free", "ollama/llama3:8b", "google_vertex/gemini-2.5-pro", "anthropic/claude-haiku-5-5:low"]) {
+for (const model of ["openrouter/anthropic/claude-sonnet-4", "openrouter/meta-llama/llama-3:free", "ollama/llama3:latest", "openrouter/x/y:beta", "anthropic/claude-sonnet-5-5:XHIGH", "ollama/llama3:8b", "google_vertex/gemini-2.5-pro", "anthropic/claude-haiku-5-5:low"]) {
   test(`the model id ${model} is accepted`, async () => {
     const { launches } = await runLoop({}, { model, quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a" }] });
     assert.equal(launches[0].model, model);

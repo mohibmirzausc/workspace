@@ -4,6 +4,7 @@ description: One round of a saturation review loop. Reviews a history-free copy 
 tools: bash, structured_output
 extensions: /Users/mohib/src/memory/src/probe/extension-isolated.ts
 acceptanceRole: read-only
+model: anthropic/claude-sonnet-5-5
 thinking: high
 systemPromptMode: replace
 inheritProjectContext: false
