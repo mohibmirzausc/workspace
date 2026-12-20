@@ -4,7 +4,8 @@ description: Reviewer that can run its own local probes (tests, builds) to check
 tools: bash, contact_supervisor
 extensions: /Users/mohib/src/memory/src/probe/extension.ts
 acceptanceRole: read-only
-thinking: high
+model: anthropic/claude-sonnet-5-5
+thinking: medium
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
