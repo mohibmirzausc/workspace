@@ -89,6 +89,37 @@ issue at warning level or above.
   in your report why you leave it.
 - `shellcheck not checked: …` or `hadolint not checked: …` is not a failure; hygiene was still checked.
 
+## Surviving mutants are questions
+
+`code-hygiene --mutants --base` (TypeScript and JavaScript; the repo needs `"mutants": { "test": … }` in
+`.code-hygiene.json`) changes the lines you added one small change at a time and notes each change ("mutant")
+that no test caught: `note: mutant m1a2b3c4: src/x.ts:42 [ConditionalExpression] \`a > b\` -> \`true\``. It takes
+minutes, so run it once before a PR, not after every edit. Answer every mutant it shows, with one of:
+
+- `code-hygiene answer <id> killed`: you wrote a test that fails with the mutant and passes without it.
+  code-hygiene runs the tests and Stryker again to check this, and refuses the answer if the mutant survives.
+- `code-hygiene answer <id> changed`: the mutant showed redundant or wrong code, and you changed the code.
+- `code-hygiene answer <id> not-useful <reason>`: a test for it would not make the suite better. Reasons:
+  `equivalent`, `message-text`, `logging`, `timing`, `config`, `cleanup`, `hard-to-reach`, `cosmetic`, `other`.
+
+Rules for the answers:
+
+- A "not-useful" answer with a true reason is as good as a test. Do not write a test only to make a mutant go away.
+- A test that kills a mutant must assert the behaviour the code should have, not only what it does now. If the
+  current behaviour looks wrong, report it instead of locking it in with a test.
+- `equivalent` means no test through the code's normal inputs can tell the mutant from the original. Replacing
+  built-ins or mocking library methods does not count. Give the reason in one line with `--why`; code-hygiene
+  refuses `equivalent` without it.
+- `hard-to-reach` is a cost reason ("a test is possible but too costly"), not a noise reason. Say so honestly; do
+  not call a reachable mutant equivalent.
+- After 3 tests that fail to kill a mutant, stop and answer `not-useful` with a reason.
+- "no test seems to reach these lines" means every mutant on those lines survived: usually a missing test, not a
+  weak one.
+- A note that the run was over its time budget lists the mutant kinds it did not test. That is expected; do not
+  raise `budgetMinutes` to make it go away.
+- Never add `// Stryker disable` comments. A repo switches a suppression rule off in `.code-hygiene.json`
+  (`"disable"`), which is the repo owner's choice.
+
 ## Searching with ast-grep
 
 Use ast-grep instead of `rg` when the shape of the code matters more than the text:

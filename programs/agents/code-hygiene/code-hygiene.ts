@@ -1056,24 +1056,39 @@ function main(argv: string[]): number {
   if (argv[0] === "record") return record(argv.slice(1), usage);
   if (argv[0] === "answer") return answerMain(argv.slice(1));
   if (argv[0] === "answers") return argv.length === 1 ? answersMain() : (console.error(usage), 2);
-  let mode: Mode = "full";
-  let base: string | undefined;
-  let json = false;
-  let allSmells = false;
-  let mutants = false;
+  const args = parseArgs(argv, usage);
+  if (typeof args === "number") return args;
+  const { mode, base, json, allSmells } = args;
+  if (args.mutants) {
+    if (mode === "full") {
+      console.error(`--mutants needs --staged or --base\n${usage}`);
+      return 2;
+    }
+    return mutantsMain(mode, base, json);
+  }
+  return hygieneMain(mode, base, json, allSmells);
+}
+
+type Args = { mode: Mode; base?: string; json: boolean; allSmells: boolean; mutants: boolean };
+
+function parseArgs(argv: string[], usage: string): Args | number {
+  const args: Args = { mode: "full", json: false, allSmells: false, mutants: false };
+  const flags: Record<string, () => void> = {
+    "--staged": () => (args.mode = "staged"),
+    "--json": () => (args.json = true),
+    "--all-smells": () => (args.allSmells = true),
+    "--mutants": () => (args.mutants = true),
+  };
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--staged") mode = "staged";
-    else if (a === "--base") {
-      mode = "base";
+    const a = argv[i]!;
+    if (a === "--base") {
+      args.mode = "base";
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
-        base = next;
+        args.base = next;
         i++;
       }
-    } else if (a === "--json") json = true;
-    else if (a === "--all-smells") allSmells = true;
-    else if (a === "--mutants") mutants = true;
+    } else if (Object.hasOwn(flags, a)) flags[a]!();
     else if (a === "-h" || a === "--help") {
       console.log(usage);
       return 0;
@@ -1082,13 +1097,10 @@ function main(argv: string[]): number {
       return 2;
     }
   }
-  if (mutants) {
-    if (mode === "full") {
-      console.error(`--mutants needs --staged or --base\n${usage}`);
-      return 2;
-    }
-    return mutantsMain(mode, base, json);
-  }
+  return args;
+}
+
+function hygieneMain(mode: Mode, base: string | undefined, json: boolean, allSmells: boolean): number {
   let r: Report;
   try {
     r = runHygiene({ cwd: process.cwd(), mode, base, allSmells });

@@ -97,6 +97,60 @@ code-hygiene runs shellcheck on shell scripts and hadolint on Dockerfiles, in ev
 - Not covered: shell inside Concourse pipeline YAML and GitHub workflow files.
 - Measured on 2026-12-17, full mode: imogen-toolchain-ops 34 issues in 9 files, compilers-ops 32 in 8, workspace 3 in 2. Most hadolint issues were `DL4006` (set `pipefail` before a pipe in `RUN`) and the version-pinning rules `DL3008` and `DL3018`.
 
+## Mutation testing (TypeScript and JavaScript)
+
+`code-hygiene --mutants --staged` (or `--base`) makes small changes ("mutants") to the TypeScript and JavaScript lines you added, runs the repo's tests on each, and notes the mutants that no test caught. A surviving mutant is a question: "would a test that fails here make the suite better?" It is a note, never a failure, and there is no score. It is opt-in: the other checks do not run in this mode.
+
+- Tool: StrykerJS 10.1.1, packaged in `programs/stryker/` and passed in by the wrapper as `CODE_HYGIENE_STRYKER`. It works on a copy of the repo in a temp folder (never in place) with the `command` test runner, and leaves no files in the repo.
+- Only added lines in non-test `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs`, `.cjs` and `.jsx` files are mutated (not `test/`, `tests/`, `__tests__/`, `*.test.*`, `*.spec.*`, `.d.ts`, or folders in the repo's `ignore` list).
+- The repo sets the test command in `.code-hygiene.json`. Without it: `mutants not checked: set "mutants": { "test": … }`.
+
+```json
+{ "mutants": { "test": "node --test src/", "disable": ["message-text"], "rules": "lint/mutants.mjs", "budgetMinutes": 10, "timeoutMinutes": 30, "workers": 2 } }
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `test` | A fast command that runs the tests covering the changed code. Each mutant runs it once. | none |
+| `disable` | Suppression rules to switch off in this repo (ids below) | `[]` |
+| `rules` | A repo file (inside the repo) with more ignore plugins; each must be a Stryker `Ignore` plugin named `repo` | none |
+| `budgetMinutes` | Time budget, 1–240 (see below) | 10 |
+| `timeoutMinutes` | Hard limit for the whole run, 1–240; Stryker and its children are then stopped | 30 |
+| `workers` | Parallel test runs, 1–4 | 2 |
+
+**What you see.** One surviving mutant per line, picked in this order: a changed condition, comparison or `&&`/`||` first, then a removed block, then other kinds, a changed string last. Neighbouring lines where every mutant survived are one entry: "no test seems to reach these lines". At most 7 entries per file (the most useful kinds first, shown in line order); the rest are counted. Each entry has a stable id (`m` + 7 hex digits, from the file, the line text and the change), so an id survives a line move.
+
+**Time budget.** Run time is about mutants × one test run ÷ workers; the size of the change does not predict it. A Stryker reporter plugin (`mutants/budget.mjs`) gets the planned mutants and the time of Stryker's first test run before any mutant runs. When the estimate is over `budgetMinutes`, it stops Stryker, and code-hygiene runs again without the least useful mutator kinds (order in `KEEP_ORDER`, from the 2026-12-20 pilot: object literals, `++`/`--` and strings go first, then removed blocks) and says what it left out. When even the most useful kind does not fit, it says so and does not run.
+
+**Suppression rules** (`mutants/ignorers.mjs`, a Stryker ignore plugin). A rule skips a node and everything inside it; skipped mutants are counted per rule. There are no in-code suppression comments.
+
+| Id | Skips |
+|---|---|
+| `logging` | debug, info, warning and trace log calls (not `console.log`, `console.error` or a bare `log()`) |
+| `quiet-block` | a block or `if` made only of log, cleanup and assert statements |
+| `time-value` | numbers named timeout, delay, interval, deadline and similar, and timer delays |
+| `env-default` | the default after `??` or `\|\|` of an environment variable |
+| `tuning-constant` | top-level `UPPER_SNAKE` number or boolean constants |
+| `capacity` | capacity hints such as `highWaterMark` (not `maxBuffer`) |
+| `cleanup` | `close`, `closeSync`, `unref`, `clearTimeout` and similar statements |
+| `temp-cleanup` | `rmSync`/`unlinkSync` statements in a `finally` block |
+| `assert` | assertions in production code |
+| `main-guard` | the check that the file runs as a program |
+| `message-text` | literal text passed directly to `new …Error(…)` or an output call (not logic that builds the text) |
+| `encoding` | encoding names such as `"utf8"` |
+| `equivalent-catch` | a `catch` that does only what leaving it does anyway (`continue` at the end of a loop, `return;`, `= undefined`) |
+
+**Answers.** `code-hygiene answer <id> killed | changed | not-useful <reason> [--why "<text>"]` records one answer in the run log:
+
+- `killed`: you added a test that fails with the mutant. code-hygiene checks it: it finds the line again by its text (the nearest copy to where it was), runs the test command once (it must pass), then runs Stryker on that one line (its first test run is the second pass on the current code) and the same mutant (same kind, original and replacement) must be caught. Otherwise the answer is refused (exit 2) and nothing is logged.
+- `changed`: the mutant showed redundant or wrong code, and you changed the code.
+- `not-useful <reason>`: reasons `equivalent`, `message-text`, `logging`, `timing`, `config`, `cleanup`, `hard-to-reach`, `cosmetic`, `other`. `equivalent` and `other` need `--why`. `equivalent` means no test through the code's normal inputs can tell the mutant from the original; replacing built-ins or mocking library methods does not count.
+- `hard-to-reach` and `other` are cost reasons. When the run log is used to propose new suppression rules, only the noise reasons (`equivalent`, `message-text`, `logging`, `timing`, `config`, `cleanup`, `cosmetic`) count.
+
+`code-hygiene answers` prints, from the run log, the useful share per mutator kind (killed and changed are useful), not-useful answers per agent, the reasons, and skipped mutants per rule. It is for review, never a gate.
+
+**Run log and state.** A `--mutants` run logs `mutants` (counts per kind and per rule, `shown`, `hiddenByFile`, `seconds`, `estimateSeconds`, and `notTested` per kind when the budget cut the run). The last shown mutants are kept per repo in `~/.local/state/code-hygiene/mutants/` (`CODE_HYGIENE_STATE` moves the state folder). One mutation run at a time on the machine: a second run says "another mutation run is going" (a lock whose process is gone is taken over).
+
 ## Switching off a global rule in one repo
 
 Add `.code-hygiene.json` to the repo root:
@@ -134,4 +188,4 @@ A repo rule moves here when it names no project paths or helpers, works for the 
 
 ## Tests
 
-`node --test programs/agents/code-hygiene/code-hygiene.test.ts` with jscpd and ast-grep on PATH, and `CODE_HYGIENE_QLTY` set to the Nix qlty (without it the tests that need the real qlty are skipped). The tests build throwaway git repos in the temp folder, and also run the global rules' own `ast-grep test`.
+`node --test programs/agents/code-hygiene/code-hygiene.test.ts` with jscpd and ast-grep on PATH, and `CODE_HYGIENE_QLTY` set to the Nix qlty (without it the tests that need the real qlty are skipped). The tests build throwaway git repos in the temp folder, and also run the global rules' own `ast-grep test`. `node --test programs/agents/code-hygiene/mutants.test.ts` tests mutation testing with a fake Stryker; with `CODE_HYGIENE_STRYKER` set to the Nix Stryker it also runs the real one on small repos.

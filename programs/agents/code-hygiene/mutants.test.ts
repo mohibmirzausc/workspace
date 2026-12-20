@@ -281,6 +281,7 @@ describe("code-hygiene --mutants", () => {
     assert.ok(n.some((l) => l.startsWith("mutants: 1 of 2 survived on changed lines; 1 to answer")), n.join("\n"));
     assert.ok(n.includes("mutants: 1 skipped by rules (message-text 1)"), n.join("\n"));
     assert.match(r.stdout.trim().split("\n").at(-1)!, /^code-hygiene mutants: 1 to answer \(notes only; never fails\)$/);
+    for (const rule of ["code-hygiene checks this", "assert the behaviour the code should have", "give the reason with --why", "After 3 tests that fail to kill a mutant, stop"]) assert.ok(r.stdout.includes(rule), rule);
     const [line] = logLines(r.log);
     assert.equal(line.source, "code-hygiene");
     assert.equal(line.mode, "staged");
@@ -512,6 +513,7 @@ describe("code-hygiene answer", () => {
     bad(/not-useful needs a reason: equivalent, message-text/, id, "not-useful");
     bad(/not-useful needs a reason: /, id, "not-useful", "boring");
     bad(/"other" needs --why "<text>"/, id, "not-useful", "other");
+    bad(/"equivalent" needs --why "<one line: why no test through the code's normal inputs can tell the mutant from the original>"/, id, "not-useful", "equivalent");
   });
 });
 

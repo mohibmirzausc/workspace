@@ -112,9 +112,18 @@ function mentions(node, test) {
 }
 
 const isImportMeta = (node) => node?.type === "MetaProperty" && node.meta.name === "import" && node.property.name === "meta";
-const isMainCheck = (node) =>
-  (isMember(node) && isImportMeta(node.object) && ["main", "url", "filename"].includes(propertyName(node.property))) ||
-  (isMember(node) && isMember(node.object) && node.object.object.type === "Identifier" && node.object.object.name === "process" && propertyName(node.object.property) === "argv");
+const isImportMetaMain = (node) => isMember(node) && isImportMeta(node.object) && ["main", "url", "filename"].includes(propertyName(node.property));
+const isProcess = (node) => node?.type === "Identifier" && node.name === "process";
+const isProcessArgvItem = (node) => isMember(node) && isMember(node.object) && isProcess(node.object.object) && propertyName(node.object.property) === "argv";
+const isMainCheck = (node) => isImportMetaMain(node) || isProcessArgvItem(node);
+const isEnvDefault = (path) => {
+  const parent = path.parentPath;
+  if (!parent?.isLogicalExpression() || path.key !== "right" || !["??", "||"].includes(parent.node.operator)) return false;
+  return isMember(parent.node.left) && objectName(parent.node.left) === "env";
+};
+const isConstantValue = (node) => isNumericExpr(node) || node?.type === "BooleanLiteral";
+const isUpperSnakeDeclarator = (path) => path.isVariableDeclarator() && path.node.id.type === "Identifier" && UPPER_SNAKE.test(path.node.id.name);
+const isTuningConstant = (path) => isUpperSnakeDeclarator(path) && isTopLevelConst(path) && isConstantValue(path.node.init);
 
 function isMessageArgument(path) {
   if (path.listKey !== "arguments" || !MESSAGE_NODES.has(path.node.type)) return false;
@@ -145,8 +154,8 @@ export const RULES = [
   ["logging", "a debug, info or warning log call; tests do not check log lines", (path) => { const call = ownCall(path); return Boolean(call && isLoggingCall(call)); }],
   ["quiet-block", "a block or if made only of log, cleanup and assert statements", (path) => (path.isBlockStatement() || path.isIfStatement()) && quietStatement(path)],
   ["time-value", "a timeout, delay, interval or deadline number; tests use fake or short clocks", (path) => isNumericExpr(path.node) && !isNumericExpr(path.parentPath?.node) && isTimeName(slotName(path) ?? "")],
-  ["env-default", "the default of an environment variable", (path) => path.parentPath?.isLogicalExpression() && path.key === "right" && ["??", "||"].includes(path.parentPath.node.operator) && isMember(path.parentPath.node.left) && objectName(path.parentPath.node.left) === "env"],
-  ["tuning-constant", "a top-level UPPER_SNAKE number or boolean constant", (path) => path.isVariableDeclarator() && path.node.id.type === "Identifier" && UPPER_SNAKE.test(path.node.id.name) && isTopLevelConst(path) && (isNumericExpr(path.node.init) || path.node.init?.type === "BooleanLiteral")],
+  ["env-default", "the default of an environment variable", isEnvDefault],
+  ["tuning-constant", "a top-level UPPER_SNAKE number or boolean constant", isTuningConstant],
   ["capacity", "a buffer or capacity size hint", (path) => path.parentPath?.isObjectProperty() && path.key === "value" && CAPACITY_KEYS.has(propertyName(path.parentPath.node.key))],
   ["cleanup", "closing, unref or clearing a timer; tests rarely see it", (path) => { const call = ownStatementCall(path); return Boolean(call && isCleanupCall(call)); }],
   ["temp-cleanup", "removing temporary files in a finally block", (path) => { const call = ownStatementCall(path); return Boolean(call && isTempCleanup(path, call)); }],

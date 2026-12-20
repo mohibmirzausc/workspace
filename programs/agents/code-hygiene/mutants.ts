@@ -87,6 +87,67 @@ function mutantId(file: string, lineText: string, m: StrykerMutant, original: st
 
 type Line = { line: number; live: StrykerMutant[]; total: number };
 
+function count(summary: MutantSummary, byLine: Map<number, Line>, m: StrykerMutant) {
+  if (m.status === "Ignored") {
+    summary.ignored++;
+    const rule = (m.statusReason ?? "").split(":")[0] || "unknown";
+    summary.ignoredByRule[rule] = (summary.ignoredByRule[rule] ?? 0) + 1;
+    return;
+  }
+  const caught = CAUGHT.has(m.status);
+  if (!caught && !LIVE.has(m.status)) return;
+  summary.tested++;
+  const per = (summary.byMutator[m.mutatorName] ??= { killed: 0, survived: 0 });
+  if (caught) {
+    summary.killed++;
+    per.killed++;
+  } else {
+    summary.survived++;
+    per.survived++;
+  }
+  const line = m.location.start.line;
+  const entry = byLine.get(line) ?? { line, live: [], total: 0 };
+  entry.total++;
+  if (!caught) entry.live.push(m);
+  byLine.set(line, entry);
+}
+
+function shownFor(file: string, lines: string[], group: Line[]): Shown {
+  const live = group.flatMap((g) => g.live).sort((a, b) => rank(a.mutatorName) - rank(b.mutatorName) || a.location.start.line - b.location.start.line || a.location.start.column - b.location.start.column);
+  const pick = live[0]!;
+  const original = originalText(lines, pick);
+  const total = group.reduce((n, g) => n + g.total, 0);
+  return {
+    id: mutantId(file, lines[pick.location.start.line - 1] ?? "", pick, original),
+    file,
+    start: group[0]!.line,
+    end: group.at(-1)!.line,
+    mutator: pick.mutatorName,
+    original: shorten(original),
+    replacement: shorten(pick.replacement ?? ""),
+    survived: live.length,
+    total,
+    allSurvived: live.length === total,
+    target: { line: pick.location.start.line, text: (lines[pick.location.start.line - 1] ?? "").trim(), original, replacement: pick.replacement ?? "" },
+  };
+}
+
+function groupLines(byLine: Map<number, Line>): Line[][] {
+  const groups: Line[][] = [];
+  let run: Line[] = [];
+  for (const entry of [...byLine.values()].sort((a, b) => a.line - b.line)) {
+    if (entry.live.length === entry.total) {
+      run.push(entry);
+      continue;
+    }
+    if (run.length) groups.push(run);
+    run = [];
+    if (entry.live.length) groups.push([entry]);
+  }
+  if (run.length) groups.push(run);
+  return groups;
+}
+
 export function summarize(report: StrykerReport, root: string): { shown: Shown[]; summary: MutantSummary } {
   const summary: MutantSummary = { tested: 0, killed: 0, survived: 0, ignored: 0, byMutator: {}, ignoredByRule: {}, shown: 0, hiddenByFile: {} };
   const shown: Shown[] = [];
@@ -94,63 +155,8 @@ export function summarize(report: StrykerReport, root: string): { shown: Shown[]
     const file = isAbsolute(name) ? relative(root, name) : name;
     const lines = data.source.split("\n");
     const byLine = new Map<number, Line>();
-    for (const m of data.mutants) {
-      if (m.status === "Ignored") {
-        summary.ignored++;
-        const rule = (m.statusReason ?? "").split(":")[0] || "unknown";
-        summary.ignoredByRule[rule] = (summary.ignoredByRule[rule] ?? 0) + 1;
-        continue;
-      }
-      const caught = CAUGHT.has(m.status);
-      if (!caught && !LIVE.has(m.status)) continue;
-      summary.tested++;
-      const per = (summary.byMutator[m.mutatorName] ??= { killed: 0, survived: 0 });
-      if (caught) {
-        summary.killed++;
-        per.killed++;
-      } else {
-        summary.survived++;
-        per.survived++;
-      }
-      const line = m.location.start.line;
-      const entry = byLine.get(line) ?? { line, live: [], total: 0 };
-      entry.total++;
-      if (!caught) entry.live.push(m);
-      byLine.set(line, entry);
-    }
-    const ordered = [...byLine.values()].sort((a, b) => a.line - b.line);
-    const inFile: Shown[] = [];
-    const show = (group: Line[]) => {
-      const live = group.flatMap((g) => g.live).sort((a, b) => rank(a.mutatorName) - rank(b.mutatorName) || a.location.start.line - b.location.start.line || a.location.start.column - b.location.start.column);
-      const pick = live[0]!;
-      const original = originalText(lines, pick);
-      const total = group.reduce((n, g) => n + g.total, 0);
-      inFile.push({
-        id: mutantId(file, lines[pick.location.start.line - 1] ?? "", pick, original),
-        file,
-        start: group[0]!.line,
-        end: group.at(-1)!.line,
-        mutator: pick.mutatorName,
-        original: shorten(original),
-        replacement: shorten(pick.replacement ?? ""),
-        survived: live.length,
-        total,
-        allSurvived: live.length === total,
-        target: { line: pick.location.start.line, text: (lines[pick.location.start.line - 1] ?? "").trim(), original, replacement: pick.replacement ?? "" },
-      });
-    };
-    let run: Line[] = [];
-    for (const entry of ordered) {
-      const all = entry.live.length === entry.total;
-      if (all) {
-        run.push(entry);
-        continue;
-      }
-      if (run.length) show(run);
-      run = [];
-      if (entry.live.length) show([entry]);
-    }
-    if (run.length) show(run);
+    for (const m of data.mutants) count(summary, byLine, m);
+    const inFile = groupLines(byLine).map((group) => shownFor(file, lines, group));
     const kept = [...inFile].sort((a, b) => rank(a.mutator) - rank(b.mutator) || a.start - b.start).slice(0, SHOWN_PER_FILE);
     if (inFile.length > kept.length) summary.hiddenByFile[file] = inFile.length - kept.length;
     shown.push(...kept.sort((a, b) => a.start - b.start));
@@ -321,6 +327,18 @@ const rulesPath = (run: MutantRun) => (run.config.rules ? join(realpathSync(run.
 const missingRules = (run: MutantRun) => `.code-hygiene.json: mutants "rules" file ${run.config.rules} does not exist`;
 const NO_TEST = 'set "mutants": { "test": "<a fast test command>" } in .code-hygiene.json (the tests that cover the changed code; each mutant runs it once)';
 
+function resultNotes(summary: MutantSummary, shown: Shown[], test: string): string[] {
+  const notes: string[] = [];
+  if (summary.tested >= 3 && !summary.killed) notes.push(`mutants: no mutant was caught. Check that "${test}" really runs the tests that cover the changed code: a command that runs no test passes for every mutant`);
+  if (!summary.tested && !summary.ignored) notes.push("mutants: no mutant to test on the changed lines");
+  else if (!summary.survived) notes.push(`mutants: all ${summary.tested} caught by the tests`);
+  else notes.push(`mutants: ${summary.survived} of ${summary.tested} survived on changed lines; ${shown.length} to answer, one per line (code-hygiene answer <id> killed | changed | not-useful <reason> [--why "<text>"])`);
+  if (summary.ignored) notes.push(`mutants: ${summary.ignored} skipped by rules (${Object.entries(summary.ignoredByRule).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, n]) => `${k} ${n}`).join(", ")})`);
+  notes.push(...shown.map(shownNote));
+  for (const [file, n] of Object.entries(summary.hiddenByFile)) notes.push(`mutants: ${n} more line${n === 1 ? "" : "s"} with survivors in ${file} ${n === 1 ? "is" : "are"} not shown (at most ${SHOWN_PER_FILE} per file, the most useful kinds first)`);
+  return notes;
+}
+
 export function runMutants(run: MutantRun): MutantReport {
   const notChecked = (why: string): MutantReport => ({ errors: [], notes: [`mutants not checked: ${why}`], shown: [] });
   const rulesFile = rulesPath(run);
@@ -341,13 +359,7 @@ export function runMutants(run: MutantRun): MutantReport {
     notes.push(...budgeted.notes);
     mkdirSync(join(run.stateDir, "mutants"), { recursive: true, mode: 0o700 });
     writeFileSync(shownPath(run.stateDir, run.root), JSON.stringify({ root: run.root, time: new Date().toISOString(), shown }), { mode: 0o600 });
-    if (summary.tested >= 3 && !summary.killed) notes.push(`mutants: no mutant was caught. Check that "${run.config.test}" really runs the tests that cover the changed code: a command that runs no test passes for every mutant`);
-    if (!summary.tested && !summary.ignored) notes.push("mutants: no mutant to test on the changed lines");
-    else if (!summary.survived) notes.push(`mutants: all ${summary.tested} caught by the tests`);
-    else notes.push(`mutants: ${summary.survived} of ${summary.tested} survived on changed lines; ${shown.length} to answer, one per line (code-hygiene answer <id> killed | changed | not-useful <reason> [--why "<text>"])`);
-    if (summary.ignored) notes.push(`mutants: ${summary.ignored} skipped by rules (${Object.entries(summary.ignoredByRule).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, n]) => `${k} ${n}`).join(", ")})`);
-    notes.push(...shown.map(shownNote));
-    for (const [file, n] of Object.entries(summary.hiddenByFile)) notes.push(`mutants: ${n} more line${n === 1 ? "" : "s"} with survivors in ${file} ${n === 1 ? "is" : "are"} not shown (at most ${SHOWN_PER_FILE} per file, the most useful kinds first)`);
+    notes.push(...resultNotes(summary, shown, run.config.test!));
     return { errors: [], notes, shown, summary };
   });
 }
@@ -404,7 +416,7 @@ export function mutantsVerdict(r: MutantReport): string {
 }
 
 export const MUTANTS_ADVICE =
-  "Answer each mutant: killed (you added a test that fails with it), changed (it showed redundant or wrong code and you changed the code), or not-useful <reason> (a test for it would not improve the suite). A not-useful answer with a true reason is as good as a test.";
+  "Answer each mutant: killed (you added a test that fails with it; code-hygiene checks this), changed (it showed redundant or wrong code and you changed the code), or not-useful <reason> (a test for it would not improve the suite). A not-useful answer with a true reason is as good as a test. A killing test must assert the behaviour the code should have, not only what it does now; if the current behaviour looks wrong, report it. equivalent means no test through the code's normal inputs can tell the mutant apart (replacing built-ins or mocking library methods does not count); give the reason with --why. After 3 tests that fail to kill a mutant, stop and answer not-useful with a reason.";
 
 export type Answer = { record?: Record<string, unknown>; error?: string };
 
@@ -425,6 +437,7 @@ export function answerMutant(args: string[], root: string, stateDir: string, ver
   if (answer === "not-useful" && (!reason || !REASONS.includes(reason))) return { error: `not-useful needs a reason: ${REASONS.join(", ")}\n${usage}` };
   if (answer !== "not-useful" && words.length) return { error: usage };
   if (reason === "other" && !why?.trim()) return { error: `"other" needs --why "<text>"\n${usage}` };
+  if (reason === "equivalent" && !why?.trim()) return { error: `"equivalent" needs --why "<one line: why no test through the code's normal inputs can tell the mutant from the original>"\n${usage}` };
   const path = shownPath(stateDir, root);
   const last = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { shown: Shown[] }) : { shown: [] };
   const mutant = last.shown.find((s) => s.id === id);
