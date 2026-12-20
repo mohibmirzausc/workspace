@@ -277,7 +277,7 @@ test("a token with spaces or capitals still counts, and a wrong token keeps the 
   assert.deepEqual(r.findings.map((f: Finding) => f.title), ["bug"]);
 });
 
-for (const model of ["openrouter/anthropic/claude-sonnet-4", "openrouter/meta-llama/llama-3:free", "ollama/llama3:latest", "openrouter/x/y:beta", "anthropic/claude-sonnet-5-5:XHIGH", "ollama/llama3:8b", "google_vertex/gemini-2.5-pro", "anthropic/claude-haiku-5-5:low"]) {
+for (const model of ["openrouter/anthropic/claude-sonnet-4", "openrouter/meta-llama/llama-3:free", "ollama/llama3:latest", "openrouter/x/y:beta", "anthropic/claude-sonnet-5-5:XHIGH", "ollama/llama3:8b", "google_vertex/gemini-2.5-pro", "anthropic/claude-haiku-5-5:low", "ollama/x:offline", "ollama/x:lowvram", "ollama/x:highspeed", "ollama/x:maximum"]) {
   test(`the model id ${model} is accepted`, async () => {
     const { launches } = await runLoop({}, { model, quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a" }] });
     assert.equal(launches[0].model, model);
