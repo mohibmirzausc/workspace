@@ -10,7 +10,7 @@ export type Ranges = Map<string, [number, number][]>;
 export type MutantConfig = { test?: string; disable: string[]; rules?: string; timeoutMinutes: number; budgetMinutes: number; workers: number };
 export type StrykerMutant = { id: string; mutatorName: string; replacement?: string; status: string; statusReason?: string; location: { start: { line: number; column: number }; end: { line: number; column: number } } };
 export type StrykerReport = { files: Record<string, { source: string; mutants: StrykerMutant[] }> };
-export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean; target: { line: number; endLine?: number; column?: number; span?: string; above?: string; copies?: number; text: string; original: string; replacement: string } };
+export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean; target: { line: number; endLine?: number; column?: number; span?: string; above?: string; copies?: number; twins?: number; text: string; original: string; replacement: string } };
 export type KillCheck = { line: number; status: string; testRuns: number };
 export type MutantSummary = { tested: number; killed: number; survived: number; ignored: number; byMutator: Record<string, { killed: number; survived: number }>; ignoredByRule: Record<string, number>; shown: number; hiddenByFile: Record<string, number>; seconds?: number; estimateSeconds?: number; notTested?: Record<string, number> };
 export type MutantReport = { errors: string[]; notes: string[]; shown: Shown[]; summary?: MutantSummary };
@@ -148,7 +148,8 @@ function shownFor(file: string, lines: string[], group: Line[]): Shown {
   const lineText = lines[at - 1] ?? "";
   const copy = lines.slice(0, at - 1).filter((l) => l.trim() === lineText.trim()).length;
   const span = spanText(lines, pick);
-  const copies = blockCopies(lines, lineText.trim(), pick.location.end.line - at, span).length;
+  const blocks = blockCopies(lines, lineText.trim(), pick.location.end.line - at, span);
+  const above = linesAbove(lines, at);
   return {
     id: mutantId(file, lineText, pick, original, copy),
     file,
@@ -160,7 +161,7 @@ function shownFor(file: string, lines: string[], group: Line[]): Shown {
     survived: live.length,
     total,
     allSurvived: live.length === total,
-    target: { line: at, endLine: pick.location.end.line, column: pick.location.start.column - indent(lineText), span, above: linesAbove(lines, at), copies, text: lineText.trim(), original, replacement: pick.replacement ?? "" },
+    target: { line: at, endLine: pick.location.end.line, column: pick.location.start.column - indent(lineText), span, above, copies: blocks.length, twins: blocks.filter((l) => linesAbove(lines, l) === above).length, text: lineText.trim(), original, replacement: pick.replacement ?? "" },
   };
 }
 
@@ -491,7 +492,7 @@ const RETRY = "if this mutant made you change the code, answer changed; otherwis
 function linesNow(run: MutantRun, m: Shown): { lines: number[] } | { error: string } {
   const path = join(run.root, m.file);
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
-  const { span, above, copies } = m.target;
+  const { span, above, copies, twins } = m.target;
   if (!lines.some((l) => l.trim() === m.target.text)) return { error: `${m.file} no longer has the line \`${shorten(m.target.text)}\`; ${RETRY}` };
   if (span === undefined) return { error: `this id was saved by an older code-hygiene; ${RETRY}` };
   const extra = Math.max(0, (m.target.endLine ?? m.target.line) - m.target.line);
@@ -501,25 +502,21 @@ function linesNow(run: MutantRun, m: Shown): { lines: number[] } | { error: stri
   if (blocks.length === 1 && (above === undefined || copies === 1)) return { lines: blocks };
   if (above === undefined) return { error: `this id was saved by an older code-hygiene, and ${m.file} has ${blocks.length} copies of ${code}, so the shown one cannot be told apart; ${RETRY}` };
   const same = blocks.filter((l) => linesAbove(lines, l) === above);
-  if (same.length === 1) return { lines: same };
   if (!same.length) return { error: `${m.file} has ${code} only where the lines just above it differ from when it was shown, so the shown one cannot be told apart; ${RETRY}` };
-  return { error: `${m.file} has ${same.length} copies of ${code} with the same lines above them, so the shown one cannot be told apart; ${RETRY}` };
+  if (same.length !== (twins ?? 1)) return { error: `${m.file} has ${same.length} ${same.length === 1 ? "copy" : "copies"} of ${code} with the same lines above it now (${twins ?? 1} when it was shown), so the shown one cannot be told apart; ${RETRY}` };
+  return { lines: same };
 }
 
-function sameMutant(report: StrykerReport, run: MutantRun, m: Shown, candidates: number[]): { mutant: StrykerMutant; line: number } | undefined {
+function sameMutants(report: StrykerReport, run: MutantRun, m: Shown, candidates: number[]): { mutant?: StrykerMutant; line: number }[] {
   for (const [name, data] of Object.entries(report.files ?? {})) {
     if ((isAbsolute(name) ? relative(run.root, name) : name) !== m.file) continue;
     const lines = data.source.split("\n");
     const samePlace = (x: StrykerMutant, line: number) => x.location.start.line === line && (m.target.column === undefined || x.location.start.column - indent(lines[line - 1] ?? "") === m.target.column);
     const sameText = (x: StrykerMutant) => originalText(lines, x) === m.target.original && (m.target.span === undefined || spanText(lines, x) === m.target.span);
     const sameChange = (x: StrykerMutant) => x.mutatorName === m.mutator && (x.replacement ?? "") === m.target.replacement && sameText(x);
-    for (const line of candidates) {
-      const mutant = data.mutants.find((x) => samePlace(x, line) && sameChange(x));
-      if (mutant) return { mutant, line };
-    }
-    return undefined;
+    return candidates.map((line) => ({ mutant: data.mutants.find((x) => samePlace(x, line) && sameChange(x)), line }));
   }
-  return undefined;
+  return candidates.map((line) => ({ line }));
 }
 
 export function verifyKill(run: MutantRun, m: Shown): { checked?: KillCheck; error?: string } {
@@ -541,10 +538,13 @@ export function verifyKill(run: MutantRun, m: Shown): { checked?: KillCheck; err
     const exclude = KEEP_ORDER.filter((kind: string) => kind !== m.mutator);
     const r = runStryker(run, bin, entries, rulesFile, { exclude, limitMs, totalMs: limitMs });
     if (r.problem || !r.report) return { error: `could not check: ${r.problem ?? "no report"}` };
-    const found = sameMutant(r.report, run, m, candidates);
-    if (!found) return { error: `Stryker made no such mutant in \`${shorten(m.target.span ?? m.target.text)}\` any more (checked ${m.file} line${candidates.length === 1 ? "" : "s"} ${candidates.join(", ")}); ${RETRY}` };
+    const all = sameMutants(r.report, run, m, candidates);
+    const missing = all.filter((f) => !f.mutant).map((f) => f.line);
+    if (missing.length) return { error: `Stryker made no such mutant in \`${shorten(m.target.span ?? m.target.text)}\` any more (checked ${m.file} line${missing.length === 1 ? "" : "s"} ${missing.join(", ")}); ${RETRY}` };
+    const twins = all.length > 1 ? ` (one of ${all.length} identical copies that cannot be told apart, so each must be caught)` : "";
+    const found = (all.find((f) => !CAUGHT.has(f.mutant!.status)) ?? all[0]!) as { mutant: StrykerMutant; line: number };
     const moved = found.line !== m.target.line ? ` (shown as line ${m.target.line}; the code moved)` : "";
-    if (!CAUGHT.has(found.mutant.status)) return { error: `the mutant on ${m.file}:${found.line}${moved} still survives: no test in \`${run.config.test}\` fails with it. Check that your test is in that command and asserts the result this line affects. After 3 tries, answer not-useful <reason> (${found.mutant.status})` };
+    if (!CAUGHT.has(found.mutant.status)) return { error: `the mutant on ${m.file}:${found.line}${moved}${twins} still survives: no test in \`${run.config.test}\` fails with it. Check that your test is in that command and asserts the result this line affects. After 3 tries, answer not-useful <reason> (${found.mutant.status})` };
     return { checked: { line: found.line, status: found.mutant.status, testRuns: 2 } };
   });
 }
