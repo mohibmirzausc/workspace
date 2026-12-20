@@ -32,7 +32,7 @@ async function runLoop(script: Record<string, Reply[]>, args: Record<string, unk
       return Promise.resolve({ ok: true, runId: key, structuredOutput: { status: "reviewed", readToken: reply.readToken ?? TOKEN, findings: reply.findings } });
     },
   };
-  const fullArgs = { reviewFolder: "/var/folders/x/T/saturation-review.Ab12Cd", reason: "test", readToken: TOKEN, quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
+  const fullArgs = { reviewFolder: "/var/folders/x/T/saturation-review.Ab12Cd", reason: "test", readToken: TOKEN, model: "anthropic/claude-sonnet-5-5", quietRoundsToStop: 2, maxRounds: 20, reviewers: Object.keys(script).map((name) => ({ name })), ...args };
   const result = await new AsyncFunction("args", "runs", source)(fullArgs, runs);
   return { result, launches };
 }
@@ -91,7 +91,7 @@ test("the task carries only the folder, the round, the focus and the reviewer's 
   const a3 = launches.find((l) => l.key === "a-r3")!;
   assert.equal(a3.agent, "saturation-reviewer");
   assert.equal(a3.cwd, "/var/folders/x/T/saturation-review.Ab12Cd");
-  assert.equal(a3.model, undefined);
+  assert.equal(a3.model, "anthropic/claude-sonnet-5-5");
   assert.deepEqual(a3.outputSchema.required, ["status", "readToken", "findings"]);
   assert.doesNotMatch(a3.task, new RegExp(TOKEN));
   assert.equal(a3.outputSchema.properties.findings.items.properties.severity.enum.join(), "critical,major,minor,nit");
@@ -133,6 +133,11 @@ for (const [name, args, error] of [
   ["a run-level cap that is a string", { maxRounds: "8" }, /args\.maxRounds must be/],
   ["a reviewer that is a string", { reviewers: ["logic"] }, /each reviewer must be an object such as/],
   ["a reviewer name that is a number", { reviewers: [{ name: 1 }] }, /needs a name made of/],
+  ["no model", { model: undefined }, /args\.model is required: .*pi --list-models/],
+  ["a model without a provider", { model: "claude-sonnet-5-5" }, /args\.model is required/],
+  ["a model with an unknown thinking level", { model: "anthropic/claude-sonnet-5-5:huge" }, /args\.model is required/],
+  ["a run model given but not valid while every reviewer has one", { model: "x", reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5" }] }, /args\.model is required/],
+  ["a reviewer model that is not valid", { reviewers: [{ name: "a", model: "haiku" }] }, /reviewer a: model must be provider\/id/],
   ["a review folder with a newline", { reviewFolder: "/tmp/x\n/saturation-review.Ab12Cd" }, /reviewFolder must be/],
   ["maxRounds below quietRoundsToStop", { quietRoundsToStop: 3, maxRounds: 2 }, /maxRounds must be/],
   ["an unknown lens", { reviewers: [{ name: "x", lens: "style" }] }, /unknown lens style/],
@@ -217,9 +222,16 @@ test("focus wins over lens, and a blank focus falls back to the lens", async () 
   assert.match(launches.find((l) => l.key === "b-r1")!.task, /^Focus: Security:/m);
 });
 
-test("a reviewer's model is passed to its rounds", async () => {
-  const { launches } = await runLoop({}, { quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a", model: "anthropic/claude-opus-5-5" }] });
-  assert.equal(launches[0].model, "anthropic/claude-opus-5-5");
+test("a reviewer's model wins over the run's model, and the result names each reviewer's model", async () => {
+  const { launches, result } = await runLoop({}, { quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5:low" }, { name: "b" }] });
+  assert.equal(launches.find((l) => l.key === "a-r1")!.model, "anthropic/claude-haiku-5-5:low");
+  assert.equal(launches.find((l) => l.key === "b-r1")!.model, "anthropic/claude-sonnet-5-5");
+  assert.deepEqual(result.reviewers.map((r: { model: string }) => r.model), ["anthropic/claude-haiku-5-5:low", "anthropic/claude-sonnet-5-5"]);
+});
+
+test("every reviewer having its own model makes the run's model optional", async () => {
+  const { result } = await runLoop({}, { model: undefined, quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5" }] });
+  assert.equal(result.reviewers[0].model, "anthropic/claude-haiku-5-5");
 });
 
 test("a malformed finding makes the round unusable without losing other reviewers", async () => {
