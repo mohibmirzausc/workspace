@@ -165,6 +165,25 @@ describe("summarize", () => {
     assert.ok(!("score" in summary));
   });
 
+  it("counts kills, survivors and skips per file, so a run log shows each file's survivor rate", () => {
+    const mutants: FakeMutant[] = [
+      { file: "src/a.ts", line: 1, mutator: "ConditionalExpression", status: "Survived" },
+      { file: "src/a.ts", line: 2, mutator: "ConditionalExpression", status: "Killed" },
+      { file: "src/a.ts", line: 3, mutator: "ConditionalExpression", status: "Timeout" },
+      { file: "src/a.ts", line: 4, mutator: "StringLiteral", status: "Ignored", reason: "message-text: the wording" },
+      { file: "src/b.ts", line: 1, mutator: "BlockStatement", status: "NoCoverage" },
+      { file: "src/c.ts", line: 1, mutator: "StringLiteral", status: "Ignored", reason: "message-text: the wording" },
+      { file: "src/d.ts", line: 1, mutator: "StringLiteral", status: "CompileError" },
+    ];
+    const { summary } = summarize(strykerJson("/r", mutants, { "src/a.ts": "a\nb\nc\nd\n", "src/b.ts": "x\n", "src/c.ts": "x\n", "src/d.ts": "x\n", "src/e.ts": "x\n" }), "/r");
+    assert.deepEqual(summary.byFile, {
+      "src/a.ts": { tested: 3, killed: 2, survived: 1, ignored: 1 },
+      "src/b.ts": { tested: 1, killed: 0, survived: 1, ignored: 0 },
+      "src/c.ts": { tested: 0, killed: 0, survived: 0, ignored: 1 },
+      "src/d.ts": { tested: 1, killed: 1, survived: 0, ignored: 0 },
+    });
+  });
+
   it("gives a mutant the same id when its line moves, and different mutants different ids", () => {
     const one = summarize(strykerJson("/r", [{ file: "src/a.ts", line: 2, mutator: "ConditionalExpression", replacement: "true", status: "Survived" }], { "src/a.ts": "x\nif (a) b();\n" }), "/r").shown[0]!;
     const moved = summarize(strykerJson("/r", [{ file: "src/a.ts", line: 4, mutator: "ConditionalExpression", replacement: "true", status: "Survived" }], { "src/a.ts": "x\ny\nz\nif (a) b();\n" }), "/r").shown[0]!;
@@ -302,6 +321,7 @@ describe("code-hygiene --mutants", () => {
     assert.equal(line.mutants.survived, 1);
     assert.equal(line.mutants.shown, 1);
     assert.deepEqual(line.mutants.ignoredByRule, { "message-text": 1 });
+    assert.deepEqual(line.mutants.byFile, { "src/a.ts": { tested: 2, killed: 1, survived: 1, ignored: 1 } });
   });
 
   it("escapes glob characters in file names, so Stryker mutates a path such as app/[id]/page.ts", () => {
