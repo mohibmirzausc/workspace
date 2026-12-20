@@ -3,6 +3,7 @@ import { accessSync, appendFileSync, closeSync, constants, copyFileSync, existsS
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
+import { answerMutant, answersTable, type MutantConfig, type MutantReport, type MutantSummary, MUTANTS_ADVICE, mutantsVerdict, readMutantConfig, runMutants } from "./mutants.ts";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
@@ -22,7 +23,7 @@ type Clone = { firstFile: { name: string; start: number; end: number }; secondFi
 const GLOBAL_DIR = import.meta.dirname;
 const DEFAULT_BASE = "origin/main";
 const OPT_OUT_FILE = ".code-hygiene.json";
-const OPT_OUT_KEYS = new Set(["disable", "base", "ignore"]);
+const OPT_OUT_KEYS = new Set(["disable", "base", "ignore", "mutants"]);
 const REF_NAME = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
 const FULL_NOTES_MAX = 10;
 const CHANGE_SMELL_NOTES_MAX = 50;
@@ -139,7 +140,7 @@ function checkKeys(data: Record<string, unknown>, allowed: Set<string>, label: s
   if (unknown.length) throw new SetupError(`${label}: unknown key ${unknown.join(", ")} (allowed: ${[...allowed].join(", ")})`);
 }
 
-type RepoConfig = { disabled: Set<string>; base?: string; ignore: string[] };
+type RepoConfig = { disabled: Set<string>; base?: string; ignore: string[]; mutants: MutantConfig };
 
 const DOT = "\uE000";
 const undot = (path: string) => path.split("/").map((seg) => (seg.startsWith(".") ? DOT + seg.slice(1) : seg)).join("/");
@@ -164,7 +165,7 @@ function ignoredBy(entries: string[]): (file: string) => boolean {
 
 function readRepoConfig(root: string): RepoConfig {
   const path = join(root, OPT_OUT_FILE);
-  if (!existsSync(path)) return { disabled: new Set(), ignore: [] };
+  if (!existsSync(path)) return { disabled: new Set(), ignore: [], mutants: readMutantConfig(undefined, OPT_OUT_FILE) };
   const data = readJson(path, OPT_OUT_FILE);
   checkKeys(data, OPT_OUT_KEYS, OPT_OUT_FILE);
   const disable = data.disable ?? [];
@@ -177,7 +178,13 @@ function readRepoConfig(root: string): RepoConfig {
   if (!Array.isArray(ignore) || !ignore.every(validIgnoreEntry)) {
     throw new SetupError(`${OPT_OUT_FILE}: "ignore" must be a list of relative paths or globs, such as "agents/*/evidence" (no "!", "..", "." or "./", commas, a leading "/", "-" or space, or only wildcards)`);
   }
-  return { disabled: new Set(disable), base, ignore };
+  let mutants: MutantConfig;
+  try {
+    mutants = readMutantConfig(data.mutants, OPT_OUT_FILE);
+  } catch (e) {
+    throw new SetupError((e as Error).message);
+  }
+  return { disabled: new Set(disable), base, ignore, mutants };
 }
 
 const span = (p: Place) => p.end - p.start;
@@ -912,14 +919,16 @@ export function formatReport(r: Report): string {
   return lines.join("\n");
 }
 
-type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean; dead?: number | null; lint?: number | null };
+type Run = { source: string; mode: Mode | null; base: string | null; exit: number; findings: number | null; smells?: number | null; allSmells?: boolean; dead?: number | null; lint?: number | null; mutants?: MutantSummary | null };
 
 const absolute = (path: string | undefined) => (path && isAbsolute(path) ? path : undefined);
 
+const stateHome = (env: NodeJS.ProcessEnv) => absolute(env.XDG_STATE_HOME) ?? join(absolute(env.HOME) ?? homedir(), ".local", "state");
+const stateDir = (env: NodeJS.ProcessEnv) => absolute(env.CODE_HYGIENE_STATE) ?? join(stateHome(env), "code-hygiene");
+
 function logPath(env: NodeJS.ProcessEnv): string | undefined {
   if (env.CODE_HYGIENE_LOG === "off") return undefined;
-  const state = absolute(env.XDG_STATE_HOME) ?? join(absolute(env.HOME) ?? homedir(), ".local", "state");
-  return absolute(env.CODE_HYGIENE_LOG) ?? join(state, "code-hygiene", "runs.jsonl");
+  return absolute(env.CODE_HYGIENE_LOG) ?? join(stateHome(env), "code-hygiene", "runs.jsonl");
 }
 
 function identity(env: NodeJS.ProcessEnv) {
@@ -931,7 +940,7 @@ function identity(env: NodeJS.ProcessEnv) {
   };
 }
 
-function recordRun(run: Run, env: NodeJS.ProcessEnv = process.env) {
+function recordRun(run: Run | Record<string, unknown>, env: NodeJS.ProcessEnv = process.env) {
   try {
     const path = logPath(env);
     if (!path) return;
@@ -959,13 +968,89 @@ function record(argv: string[], usage: string): number {
   return 0;
 }
 
+function gitRoot(cwd: string, env: NodeJS.ProcessEnv): string {
+  const top = run("git", ["rev-parse", "--show-toplevel"], cwd, env);
+  if (top.status !== 0) throw new SetupError(`${cwd} is not inside a git repository`);
+  return top.stdout.trim();
+}
+
+function mutantsReport(mode: Mode, baseArg: string | undefined, env: NodeJS.ProcessEnv): MutantReport & { base?: string } {
+  const notes: string[] = [];
+  let base: string | undefined;
+  try {
+    const root = gitRoot(process.cwd(), env);
+    const config = readRepoConfig(root);
+    base = baseArg ?? config.base ?? DEFAULT_BASE;
+    const { ranges } = changedRanges(root, mode, base, env, notes);
+    const r = runMutants({ root, ranges, skip: ignoredBy(config.ignore), env, config: config.mutants, stateDir: stateDir(env) });
+    return { ...r, notes: [...notes, ...r.notes], ...(mode === "base" ? { base } : {}) };
+  } catch (e) {
+    if (e instanceof SetupError) return { errors: [e.message], notes, shown: [], ...(mode === "base" && base ? { base } : {}) };
+    throw e;
+  }
+}
+
+function mutantsMain(mode: Mode, base: string | undefined, json: boolean): number {
+  let r: MutantReport & { base?: string };
+  try {
+    r = mutantsReport(mode, base, process.env);
+  } catch (e) {
+    r = { errors: [`code-hygiene crashed: ${(e as Error).stack ?? String(e)}`], notes: [], shown: [] };
+  }
+  const lines = [...r.errors.map((e) => `error: ${e}`), ...r.notes.map((n) => `note: ${printable(n)}`), ...(r.shown.length ? [MUTANTS_ADVICE] : []), mutantsVerdict(r)];
+  console.log(json ? JSON.stringify(r, null, 2) : lines.join("\n"));
+  const exit = r.errors.length ? 2 : 0;
+  recordRun({ source: "code-hygiene", mode, base: mode === "base" ? (r.base ?? base ?? DEFAULT_BASE) : null, exit, findings: null, mutants: r.summary ?? null });
+  return exit;
+}
+
+function answerMain(args: string[]): number {
+  let root: string;
+  try {
+    root = gitRoot(process.cwd(), process.env);
+  } catch (e) {
+    console.error(`error: ${(e as Error).message}`);
+    return 2;
+  }
+  const a = answerMutant(args, root, stateDir(process.env));
+  if (a.error || !a.record) {
+    console.error(a.error);
+    return 2;
+  }
+  recordRun(a.record);
+  console.log(`recorded: ${args[0]} ${args.slice(1).join(" ")}`);
+  return 0;
+}
+
+function answersMain(): number {
+  const path = logPath(process.env);
+  const lines = path && existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((l) => {
+    try {
+      return [JSON.parse(l) as Record<string, unknown>];
+    } catch {
+      return [];
+    }
+  }) : [];
+  console.log(answersTable(lines));
+  return 0;
+}
+
 function main(argv: string[]): number {
-  const usage = "usage: code-hygiene [--staged | --base [<ref>]] [--all-smells] [--json]   (--base defaults to base in .code-hygiene.json, else origin/main)\n       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)";
+  const usage = [
+    "usage: code-hygiene [--staged | --base [<ref>]] [--all-smells] [--json]   (--base defaults to base in .code-hygiene.json, else origin/main)",
+    "       code-hygiene --mutants (--staged | --base [<ref>]) [--json]   (mutation testing of the added TypeScript/JavaScript lines with Stryker; notes only)",
+    '       code-hygiene answer <id> killed | changed | not-useful <reason> [--why "<text>"]   (answer a mutant from the last --mutants run)',
+    "       code-hygiene answers   (usefulness per mutator, agent, reason and rule, from the run log)",
+    "       code-hygiene record --source <gate name> --exit <code>   (adds a line to the run log)",
+  ].join("\n");
   if (argv[0] === "record") return record(argv.slice(1), usage);
+  if (argv[0] === "answer") return answerMain(argv.slice(1));
+  if (argv[0] === "answers") return argv.length === 1 ? answersMain() : (console.error(usage), 2);
   let mode: Mode = "full";
   let base: string | undefined;
   let json = false;
   let allSmells = false;
+  let mutants = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--staged") mode = "staged";
@@ -978,6 +1063,7 @@ function main(argv: string[]): number {
       }
     } else if (a === "--json") json = true;
     else if (a === "--all-smells") allSmells = true;
+    else if (a === "--mutants") mutants = true;
     else if (a === "-h" || a === "--help") {
       console.log(usage);
       return 0;
@@ -985,6 +1071,13 @@ function main(argv: string[]): number {
       console.error(usage);
       return 2;
     }
+  }
+  if (mutants) {
+    if (mode === "full") {
+      console.error(`--mutants needs --staged or --base\n${usage}`);
+      return 2;
+    }
+    return mutantsMain(mode, base, json);
   }
   let r: Report;
   try {
