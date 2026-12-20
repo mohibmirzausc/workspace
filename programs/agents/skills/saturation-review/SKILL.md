@@ -1,0 +1,166 @@
+---
+name: saturation-review
+description: Use when running the saturation review pilot (Pi only, needs pi-subagents) - reviewers that each loop on a change until K rounds in a row bring no new critical or major finding, sandboxed with no shared memory, no network and no history after the change. Pilot only; not yet the default review loop.
+---
+
+# Saturation review (pilot)
+
+Each reviewer reviews the same change again and again. Each round it sees only its own earlier findings and must
+not report them again. A **high** finding is one with severity `critical` or `major`. A round with no new high
+finding is **quiet**. A reviewer stops after `quietRoundsToStop` quiet rounds in a row (K), after
+`maxMissingInARow` rounds in a row with no usable result (default 3), or at `maxRounds`. A missing, failed or blocked
+round leaves the quiet streak unchanged.
+
+This needs Pi with pi-subagents: Claude Code cannot run it.
+
+## Before you start
+
+Check all of these. If one fails, every reviewer round fails to start, and the result says `failing`:
+
+```bash
+test -f ~/src/memory/src/probe/extension-isolated.ts
+test -f ~/.pi/agent/agents/saturation-reviewer.md
+test -x ~/.pi/agent/skills/saturation-review/make-review-copy.sh
+command -v nono
+```
+
+- `extension-isolated.ts` comes from memory PR #96 (branch `feat/probe-isolated`). Pull `~/src/memory` after it
+  merges.
+- The agent and the skill reach `~/.pi/agent` only through home-manager: run `homeswitch` (or `install.sh`) after the
+  workspace PR that changed them merges.
+
+The reviewer agent lists only the isolated sandbox in `extensions:`, so pi-subagents loads no other extension in its
+children: no memory tools, no memory guidance, no intercom, no guardrails (pi-subagents `docs/agents.md`, the
+`extensions` field).
+
+## 1. Write CHANGE.md
+
+Write it before you make the copy. It says what the change is for and nothing else. Take the intent and scope from
+the PR title and description, and leave out:
+
+- earlier reviews, review rounds and fixes for findings ("fixes from the first review");
+- known bugs, later fixes, later commits, follow-up PRs;
+- ledger text, memory pages, ASKS.md and anything a reviewer could use as an answer key.
+
+Example:
+
+```markdown
+# Add a retry to the upload client
+
+Uploads that fail with a 5xx now retry up to 3 times with backoff. Other errors fail at once as before.
+Scope: src/upload/client.ts and its tests.
+```
+
+## 2. Make a review copy
+
+```bash
+~/.pi/agent/skills/saturation-review/make-review-copy.sh <repo> <base> <head> <change.md> [excluded path ...]
+```
+
+It prints one line: a new folder made with `mktemp -d`, outside `~/src` and `~/.pi`. Messages go to stderr.
+
+- `tree/`: the code at head, in a git repository with only two commits, tagged `pr-base` and `pr-head`. Nothing
+  after head is in it, so a reviewer cannot read a later fix. `tree/` is head exactly: the source repo's config,
+  `.gitattributes`, filters, LFS and hooks do not change it.
+- `change.diff`: the diff from the merge base of base and head to head.
+- `CHANGE.md`: a copy of `<change.md>`.
+
+For the memory repo, or any repo whose base or head holds `ledger/` or `ASKS.md` (so a clone of it too), it leaves
+out `ledger`, `pages`, `sealed`, `agents`, `ASKS.md`, `INDEX.md`, `START_HERE.md` and `docs/fleet-backlog.md`. Name
+other paths to leave out after `<change.md>`.
+
+It refuses, with exit 1 and a message, when:
+
+- base already contains head, or the change is empty once the excluded paths are left out;
+- base and head share no history;
+- base or head holds a submodule entry, or two paths that differ only in letter case;
+- `$TMPDIR` is inside `~/src`, `~/.pi` or the memory folder (in any letter case).
+
+The folder stays after the run. It is in the system temp folder, which macOS clears; delete it yourself only if you
+must.
+
+## 3. Choose K and maxRounds
+
+You choose them for each run and say why in `reason`. There is no default: the loop refuses to start without them.
+The pilot measures how well these choices work; until it reports, use these starting points:
+
+| Situation | K | maxRounds |
+|-----------|---|-----------|
+| Small, low-risk change (docs, a rename, a few lines) | 1 | 3 |
+| Normal change | 2 | 8 |
+| Security-sensitive, a sandbox, auth, data loss risk, or a large diff | 3 | 12 |
+
+Raise K for a lens that found a high finding after a quiet round in an earlier run of the same kind of change. Lower
+`maxRounds` when tokens matter more than a missed finding. A reviewer may set its own `quietRoundsToStop` and
+`maxRounds`, which win over the run's.
+
+pi-subagents starts at most 64 children per workflow, so the loop refuses to start when the reviewers' `maxRounds`
+add up to more than 64 (four lenses: at most 16 each).
+
+## 4. Run the loop
+
+```js
+subagent({
+  workflow: "/Users/<you>/.pi/agent/skills/saturation-review/saturation-loop.js",
+  async: true,
+  args: {
+    reviewFolder: "<the folder make-review-copy.sh printed>",
+    quietRoundsToStop: 2,
+    maxRounds: 8,
+    reason: "normal change: 300 lines in one module, no security surface",
+  },
+});
+```
+
+- The workflow path must be absolute: pi-subagents does not expand `~`.
+- `reviewFolder` must be the exact folder the copy script printed (`…/saturation-review.XXXXXX`). The loop refuses
+  any other folder, because it becomes every reviewer's readable working folder.
+- Use `async: true`. A run can take dozens of reviewer rounds, one after another per reviewer. pi-subagents wakes
+  you when the workflow ends; its completion message holds the return value, and `status.json` in the run folder
+  holds it in full (`workflow.value`).
+
+With no `reviewers`, four reviewers run, one per lens, each in its own loop:
+
+- `logic`: logic and completeness against CHANGE.md, edges, missing tests for core behaviour;
+- `security`: injection, path tricks, secrets, unsafe defaults, sandbox escapes, trust boundaries;
+- `bugs`: a free bug hunt anywhere in the changed code;
+- `agent-use`: how easily an AI agent uses the change: names, docs, error messages, silent failures.
+
+To pick lenses or add your own, pass a non-empty
+`reviewers: [{ name, lens?, focus?, model?, quietRoundsToStop?, maxRounds? }]`. `focus` is free text and wins over
+`lens`; a reviewer with neither reviews the overall integrity of the change.
+
+Every round is one `saturation-reviewer` child (`programs/agents/pi-subagents/saturation-reviewer.md`) with the
+review folder as its cwd. Its bash runs in the isolated probe sandbox: it reads only its cwd, the system and the
+toolchains, writes only a scratch folder, and has no network and no `MEM_*` variables.
+
+## 5. Read the result
+
+```text
+{
+  reason,                      why you chose K and maxRounds
+  reviewFolder,
+  reviewers: [{
+    reviewer, lens, quietRoundsToStop, maxRounds,
+    stop,                      "saturated" | "failing" | "cap"
+    rounds,                    rounds run
+    firstQuietRound,           null if no round was quiet
+    highAfterFirstQuiet,       ids of high findings found after the first quiet round
+    perRound: [{ round, kind, newFindings, newHigh, streakAfter, runId, failure }],
+    findings: [{ id, round, title, severity, location, issue, evidence, suggestedFix? }]
+  }]
+}
+```
+
+- `stop: "saturated"`: K quiet rounds in a row. This is the normal end.
+- `stop: "failing"`: the reviewer had `maxMissingInARow` unusable rounds in a row. **It did not review: do not report
+  the change as clean.** Read `perRound[].failure` for each `missing` round, fix the cause and run again.
+- `stop: "cap"`: the reviewer reached `maxRounds` while it was still finding high issues. Treat the review as
+  unfinished.
+- `kind` is `quiet`, `productive` (at least one new high finding) or `missing` (no usable result: the child failed,
+  was blocked, or gave no structured output). `failure` says why, for `missing` rounds only.
+
+The four lenses look at the same change, so their findings overlap. Merge duplicates before you count or report
+them.
+
+A finding is only a claim. Check each high finding with a probe or a fresh-context reviewer before you count it.
