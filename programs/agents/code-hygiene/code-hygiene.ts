@@ -760,7 +760,7 @@ function shellcheckRc(root: string, work: string): { rc: string } | { error: str
   try {
     text = readFileSync(rc, "utf8");
   } catch (e) {
-    return { error: `could not read .shellcheckrc: ${(e as Error).message}` };
+    return { error: `could not read .shellcheckrc: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}` };
   }
   const safe = join(work, "shellcheckrc");
   writeFileSync(safe, text.split("\n").filter((l) => !SOURCE_RC_KEY.test(l)).join("\n"));

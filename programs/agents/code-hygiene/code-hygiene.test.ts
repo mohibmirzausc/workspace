@@ -1673,12 +1673,12 @@ describe("shell and Dockerfile linters", () => {
     assert.equal(r.lint, 0);
   });
 
-  it("an unreadable .shellcheckrc skips shellcheck with a note, and the other checks still run", needsLinters, () => {
+  it("an unreadable .shellcheckrc skips shellcheck with a note, and the other checks still run", process.getuid?.() === 0 ? { skip: "chmod 000 does not stop root" } : needsLinters, () => {
     const dir = repo({ "scripts/a.sh": unusedVar, "Dockerfile": pipeDockerfile, ".shellcheckrc": "disable=SC2034\n" });
     chmodSync(join(dir, ".shellcheckrc"), 0o000);
     const r = runHygiene({ cwd: dir, env: withLinters() });
     assert.deepEqual(r.errors, []);
-    assert.ok(r.notes.some((n) => /^shellcheck not checked: could not read \.shellcheckrc: EACCES/.test(n)), r.notes.join("\n"));
+    assert.ok(r.notes.some((n) => n === "shellcheck not checked: could not read .shellcheckrc: EACCES"), r.notes.join("\n"));
     assert.deepEqual(lintNotes(r).map((n) => n.split(" [")[0]), ["lint: Dockerfile:2"]);
     assert.equal(r.lint, 1);
   });
