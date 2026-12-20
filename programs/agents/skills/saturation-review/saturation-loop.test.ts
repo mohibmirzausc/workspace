@@ -99,7 +99,7 @@ test("the task carries only the folder, the round, the focus and the reviewer's 
   assert.doesNotMatch(a3.task, /b-bug/);
   const lines = a3.task.split("\n").filter((l) => l && !l.startsWith("- a-"));
   assert.deepEqual(lines, [
-    "Review folder: /var/folders/x/T/saturation-review.Ab12Cd",
+    "Review folder (R in your instructions): /var/folders/x/T/saturation-review.Ab12Cd",
     "Round 3 of your own review loop.",
     "Focus: the overall integrity of the change.",
     "Read /var/folders/x/T/saturation-review.Ab12Cd/READ-TOKEN in this round, and return its 16 hex digits as readToken.",

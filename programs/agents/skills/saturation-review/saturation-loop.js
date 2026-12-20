@@ -122,7 +122,7 @@ const outputSchema = {
   required: ["status", "readToken", "findings"],
   properties: {
     status: { type: "string", enum: ["reviewed", "blocked"] },
-    readToken: { type: "string", description: "the 16 hex digits in R/READ-TOKEN (cat R/READ-TOKEN)" },
+    readToken: { type: "string", description: "the 16 hex digits in the READ-TOKEN file at the top of the review folder" },
     blockedReason: { type: "string" },
     findings: { type: "array", items: findingSchema },
   },
@@ -148,7 +148,7 @@ function focusFor(reviewer) {
 
 function taskFor(reviewer, round, findings) {
   return [
-    `Review folder: ${reviewFolder}`,
+    `Review folder (R in your instructions): ${reviewFolder}`,
     `Round ${round} of your own review loop.`,
     `Focus: ${focusFor(reviewer)}`,
     `Read ${reviewFolder}/READ-TOKEN in this round, and return its 16 hex digits as readToken.`,
