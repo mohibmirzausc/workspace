@@ -193,6 +193,8 @@ built-ins don't fit (Mohib: try the built-ins first).
   nono, writing only a scratch folder, and refuses pushes, `gh`, registries,
   pipelines and shared Docker changes. Loading its own extension turns off the
   ambient ones (guardrails, memory) for this child; the sandbox replaces them.
+  It runs on Sonnet 5.5 with thinking medium, because Opus reviews cost too
+  much; a launcher can pass `model` for one run that needs more.
   See `~/src/memory/docs/probe-reviewer.md`.
 
 Chosen from eight competing npm packages because it shares an author with
