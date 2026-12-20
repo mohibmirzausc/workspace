@@ -3,33 +3,37 @@ import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, normalize, relative } from "node:path";
+import { chooseMutators, OVER_BUDGET_EXIT } from "./mutants/budget.mjs";
 import { RULE_IDS } from "./mutants/ignorers.mjs";
 
 export type Ranges = Map<string, [number, number][]>;
-export type MutantConfig = { test?: string; disable: string[]; rules?: string; timeoutMinutes: number; workers: number };
+export type MutantConfig = { test?: string; disable: string[]; rules?: string; timeoutMinutes: number; budgetMinutes: number; workers: number };
 export type StrykerMutant = { id: string; mutatorName: string; replacement?: string; status: string; statusReason?: string; location: { start: { line: number; column: number }; end: { line: number; column: number } } };
 export type StrykerReport = { files: Record<string, { source: string; mutants: StrykerMutant[] }> };
-export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean };
-export type MutantSummary = { tested: number; killed: number; survived: number; ignored: number; byMutator: Record<string, { killed: number; survived: number }>; ignoredByRule: Record<string, number>; shown: number; seconds?: number };
+export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean; target: { line: number; text: string; original: string; replacement: string } };
+export type KillCheck = { line: number; status: string; testRuns: number };
+export type MutantSummary = { tested: number; killed: number; survived: number; ignored: number; byMutator: Record<string, { killed: number; survived: number }>; ignoredByRule: Record<string, number>; shown: number; hiddenByFile: Record<string, number>; seconds?: number; estimateSeconds?: number; notTested?: Record<string, number> };
 export type MutantReport = { errors: string[]; notes: string[]; shown: Shown[]; summary?: MutantSummary };
 export type MutantRun = { root: string; ranges: Ranges; skip: (file: string) => boolean; env: NodeJS.ProcessEnv; config: MutantConfig; stateDir: string };
 
-const CONFIG_KEYS = new Set(["test", "disable", "rules", "timeoutMinutes", "workers"]);
+const CONFIG_KEYS = new Set(["test", "disable", "rules", "timeoutMinutes", "budgetMinutes", "workers"]);
 const MUTATED_FILE = /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx)$/;
 const TEST_FILE = /(^|\/)(__tests__|tests?)\/|\.(test|spec)\.[cm]?[jt]sx?$|\.d\.[cm]?ts$/;
 const CAUGHT = new Set(["Killed", "Timeout", "CompileError", "RuntimeError"]);
 const LIVE = new Set(["Survived", "NoCoverage"]);
 const FIRST = new Set(["ConditionalExpression", "EqualityOperator", "LogicalOperator"]);
 const SHOWN_TEXT_MAX = 80;
+const SHOWN_PER_FILE = 7;
 const OUTPUT_TAIL = 3;
 const IGNORERS = join(import.meta.dirname, "mutants", "ignorers.mjs");
+const BUDGET = join(import.meta.dirname, "mutants", "budget.mjs");
 export const ANSWERS = ["killed", "changed", "not-useful"];
 export const REASONS = ["equivalent", "message-text", "logging", "timing", "config", "cleanup", "hard-to-reach", "cosmetic", "other"];
 
 const wholeNumber = (v: unknown, min: number, max: number) => typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
 
 export function readMutantConfig(value: unknown, label: string): MutantConfig {
-  const out: MutantConfig = { disable: [], timeoutMinutes: 30, workers: 2 };
+  const out: MutantConfig = { disable: [], timeoutMinutes: 30, budgetMinutes: 10, workers: 2 };
   if (value === undefined) return out;
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`${label}: "mutants" must be an object`);
   const data = value as Record<string, unknown>;
@@ -52,6 +56,10 @@ export function readMutantConfig(value: unknown, label: string): MutantConfig {
   if (data.timeoutMinutes !== undefined) {
     if (!wholeNumber(data.timeoutMinutes, 1, 240)) throw new Error(`${label}: mutants "timeoutMinutes" must be a whole number from 1 to 240`);
     out.timeoutMinutes = data.timeoutMinutes as number;
+  }
+  if (data.budgetMinutes !== undefined) {
+    if (!wholeNumber(data.budgetMinutes, 1, 240)) throw new Error(`${label}: mutants "budgetMinutes" must be a whole number from 1 to 240`);
+    out.budgetMinutes = data.budgetMinutes as number;
   }
   if (data.workers !== undefined) {
     if (!wholeNumber(data.workers, 1, 4)) throw new Error(`${label}: mutants "workers" must be a whole number from 1 to 4`);
@@ -80,7 +88,7 @@ function mutantId(file: string, lineText: string, m: StrykerMutant, original: st
 type Line = { line: number; live: StrykerMutant[]; total: number };
 
 export function summarize(report: StrykerReport, root: string): { shown: Shown[]; summary: MutantSummary } {
-  const summary: MutantSummary = { tested: 0, killed: 0, survived: 0, ignored: 0, byMutator: {}, ignoredByRule: {}, shown: 0 };
+  const summary: MutantSummary = { tested: 0, killed: 0, survived: 0, ignored: 0, byMutator: {}, ignoredByRule: {}, shown: 0, hiddenByFile: {} };
   const shown: Shown[] = [];
   for (const [name, data] of Object.entries(report.files ?? {})) {
     const file = isAbsolute(name) ? relative(root, name) : name;
@@ -111,12 +119,13 @@ export function summarize(report: StrykerReport, root: string): { shown: Shown[]
       byLine.set(line, entry);
     }
     const ordered = [...byLine.values()].sort((a, b) => a.line - b.line);
+    const inFile: Shown[] = [];
     const show = (group: Line[]) => {
       const live = group.flatMap((g) => g.live).sort((a, b) => rank(a.mutatorName) - rank(b.mutatorName) || a.location.start.line - b.location.start.line || a.location.start.column - b.location.start.column);
       const pick = live[0]!;
       const original = originalText(lines, pick);
       const total = group.reduce((n, g) => n + g.total, 0);
-      shown.push({
+      inFile.push({
         id: mutantId(file, lines[pick.location.start.line - 1] ?? "", pick, original),
         file,
         start: group[0]!.line,
@@ -127,6 +136,7 @@ export function summarize(report: StrykerReport, root: string): { shown: Shown[]
         survived: live.length,
         total,
         allSurvived: live.length === total,
+        target: { line: pick.location.start.line, text: (lines[pick.location.start.line - 1] ?? "").trim(), original, replacement: pick.replacement ?? "" },
       });
     };
     let run: Line[] = [];
@@ -141,6 +151,9 @@ export function summarize(report: StrykerReport, root: string): { shown: Shown[]
       if (entry.live.length) show([entry]);
     }
     if (run.length) show(run);
+    const kept = [...inFile].sort((a, b) => rank(a.mutator) - rank(b.mutator) || a.start - b.start).slice(0, SHOWN_PER_FILE);
+    if (inFile.length > kept.length) summary.hiddenByFile[file] = inFile.length - kept.length;
+    shown.push(...kept.sort((a, b) => a.start - b.start));
   }
   summary.shown = shown.length;
   return { shown, summary };
@@ -181,7 +194,7 @@ function alive(pid: number): boolean {
   }
 }
 
-function strykerConfig(run: MutantRun, mutate: string[], work: string, rulesFile: string | undefined) {
+function strykerConfig(run: MutantRun, mutate: string[], work: string, rulesFile: string | undefined, exclude: string[]) {
   return {
     testRunner: "command",
     commandRunner: { command: run.config.test },
@@ -190,9 +203,10 @@ function strykerConfig(run: MutantRun, mutate: string[], work: string, rulesFile
     mutate,
     inPlace: false,
     disableTypeChecks: false,
-    plugins: ["@stryker-mutator/*", IGNORERS, ...(rulesFile ? [rulesFile] : [])],
+    plugins: ["@stryker-mutator/*", IGNORERS, BUDGET, ...(rulesFile ? [rulesFile] : [])],
     ignorers: ["code-hygiene", ...(rulesFile ? ["repo"] : [])],
-    reporters: ["json"],
+    ...(exclude.length ? { mutator: { excludedMutations: exclude } } : {}),
+    reporters: ["json", "code-hygiene-budget"],
     jsonReporter: { fileName: join(work, "report.json") },
     tempDirName: join(work, "sandbox"),
     cleanTempDir: true,
@@ -214,54 +228,117 @@ function lastLines(text: string): string {
   return text.trim().split("\n").filter(Boolean).slice(-OUTPUT_TAIL).join(" | ");
 }
 
-function runStryker(run: MutantRun, mutate: string[], rulesFile: string | undefined): { report?: StrykerReport; problem?: string; seconds: number } {
-  const bin = run.env.CODE_HYGIENE_STRYKER;
-  const started = Date.now();
-  const seconds = () => Math.round((Date.now() - started) / 1000);
-  if (!bin || !isAbsolute(bin)) return { problem: "CODE_HYGIENE_STRYKER is not set to an absolute path (the code-hygiene wrapper sets it; ask the user to run ~/src/workspace/install.sh)", seconds: 0 };
+type Plan = { testMs: number; byMutator: Record<string, number> };
+type StrykerResult = { report?: StrykerReport; problem?: string; plan?: Plan; overBudget?: boolean };
+type Attempt = { budgetMs?: number; exclude: string[]; limitMs: number; totalMs: number };
+
+const childEnv = (env: NodeJS.ProcessEnv) => {
+  const { NODE_TEST_CONTEXT: _testContext, CODE_HYGIENE_MUTANT_BUDGET_MS: _budget, ...rest } = env;
+  return rest;
+};
+
+function runStryker(run: MutantRun, bin: string, mutate: string[], rulesFile: string | undefined, attempt: Attempt): StrykerResult {
   const work = mkdtempSync(join(tmpdir(), "code-hygiene-mutants-"));
   try {
     const configPath = join(work, "stryker.config.json");
-    writeFileSync(configPath, JSON.stringify(strykerConfig(run, mutate, work, rulesFile), null, 1));
-    const limitMs = Number(run.env.CODE_HYGIENE_MUTANT_TIMEOUT_MS) || run.config.timeoutMinutes * 60_000;
-    const { NODE_TEST_CONTEXT: _testContext, ...env } = run.env;
-    const r = spawnSync(bin, ["run", configPath], { cwd: run.root, env: { ...env, CODE_HYGIENE_MUTANT_DISABLE: run.config.disable.join(",") }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: limitMs, detached: true });
+    const planPath = join(work, "plan.json");
+    writeFileSync(configPath, JSON.stringify(strykerConfig(run, mutate, work, rulesFile, attempt.exclude), null, 1));
+    const env = childEnv(run.env);
+    const budget = attempt.budgetMs ? { CODE_HYGIENE_MUTANT_BUDGET_MS: String(attempt.budgetMs) } : {};
+    const strykerEnv = { ...env, ...budget, CODE_HYGIENE_MUTANT_DISABLE: run.config.disable.join(","), CODE_HYGIENE_MUTANT_PLAN: planPath, CODE_HYGIENE_MUTANT_WORKERS: String(run.config.workers) };
+    const r = spawnSync(bin, ["run", configPath], { cwd: run.root, env: strykerEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: attempt.limitMs, detached: true });
+    const plan = existsSync(planPath) ? (JSON.parse(readFileSync(planPath, "utf8")) as Plan) : undefined;
     if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
       killGroup(r.pid);
-      return { problem: `Stryker took longer than ${limitMs / 1000} s and was stopped`, seconds: seconds() };
+      return { problem: `Stryker took longer than ${attempt.totalMs / 1000} s and was stopped` };
     }
-    if (r.error) return { problem: `Stryker could not run: ${r.error.message}`, seconds: seconds() };
-    if (r.status !== 0) return { problem: `Stryker exited with ${r.status ?? r.signal}: ${lastLines(`${r.stdout}\n${r.stderr}`)}`, seconds: seconds() };
+    if (r.error) return { problem: `Stryker could not run: ${r.error.message}` };
+    if (r.status === OVER_BUDGET_EXIT && plan) {
+      killGroup(r.pid);
+      return { plan, overBudget: true };
+    }
+    if (r.status !== 0) return { problem: `Stryker exited with ${r.status ?? r.signal}: ${lastLines(`${r.stdout}\n${r.stderr}`)}` };
     const reportPath = join(work, "report.json");
-    if (!existsSync(reportPath)) return { problem: `Stryker wrote no report: ${lastLines(`${r.stdout}\n${r.stderr}`)}`, seconds: seconds() };
-    return { report: JSON.parse(readFileSync(reportPath, "utf8")) as StrykerReport, seconds: seconds() };
+    if (!existsSync(reportPath)) return { problem: `Stryker wrote no report: ${lastLines(`${r.stdout}\n${r.stderr}`)}` };
+    return { report: JSON.parse(readFileSync(reportPath, "utf8")) as StrykerReport, ...(plan ? { plan } : {}) };
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 }
 
+const duration = (ms: number) => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : `${Math.round(ms / 60_000)} min`);
+const testRun = (plan: Plan, workers: number) => `one test run ${Math.round(plan.testMs / 100) / 10} s, ${workers} worker${workers === 1 ? "" : "s"}`;
+
+type Budgeted = { result: StrykerResult; notes: string[]; estimateMs?: number; notTested?: Record<string, number> };
+
+const NO_STRYKER = "CODE_HYGIENE_STRYKER is not set to an absolute path (the code-hygiene wrapper sets it; ask the user to run ~/src/workspace/install.sh)";
+const strykerBin = (env: NodeJS.ProcessEnv) => (env.CODE_HYGIENE_STRYKER && isAbsolute(env.CODE_HYGIENE_STRYKER) ? env.CODE_HYGIENE_STRYKER : undefined);
+const timeLimitMs = (run: MutantRun) => Number(run.env.CODE_HYGIENE_MUTANT_TIMEOUT_MS) || run.config.timeoutMinutes * 60_000;
+
+function runWithinBudget(run: MutantRun, mutate: string[], rulesFile: string | undefined): Budgeted | { problem: string } {
+  const bin = strykerBin(run.env);
+  if (!bin) return { problem: NO_STRYKER };
+  const started = Date.now();
+  const limitMs = timeLimitMs(run);
+  const budgetMs = Number(run.env.CODE_HYGIENE_MUTANT_BUDGET_MS) || run.config.budgetMinutes * 60_000;
+  const workers = run.config.workers;
+  const first = runStryker(run, bin, mutate, rulesFile, { budgetMs, exclude: [], limitMs, totalMs: limitMs });
+  if (!first.overBudget || !first.plan) {
+    if (first.problem) return { problem: first.problem };
+    const estimateMs = first.plan ? chooseMutators(first.plan.byMutator, first.plan.testMs, workers, 0).estimateMs : undefined;
+    return { result: first, notes: [], ...(estimateMs !== undefined ? { estimateMs } : {}) };
+  }
+  const plan = first.plan;
+  const choice = chooseMutators(plan.byMutator, plan.testMs, workers, budgetMs);
+  const total = Object.values(plan.byMutator).reduce((a, b) => a + b, 0);
+  if (!choice.keep.length) {
+    const top = choice.drop[0]!;
+    const topMs = chooseMutators({ [top]: plan.byMutator[top]! }, plan.testMs, workers, 0).estimateMs;
+    return { problem: `even the ${plan.byMutator[top]} ${top} mutants would take about ${duration(topMs)} (${testRun(plan, workers)}), over the ${duration(budgetMs)} budget; use a faster mutants.test command, or raise mutants.budgetMinutes` };
+  }
+  const notTested = Object.fromEntries(choice.drop.map((m: string) => [m, plan.byMutator[m]!]));
+  const note = `mutants: about ${duration(choice.estimateMs)} for ${total} mutants (${testRun(plan, workers)}) is over the ${duration(budgetMs)} budget (mutants.budgetMinutes); tested only ${choice.keep.join(", ")} (${choice.keptMutants} mutants, about ${duration(choice.keptMs)}); not tested: ${choice.drop.map((m: string) => `${m} ${plan.byMutator[m]}`).join(", ")}`;
+  const second = runStryker(run, bin, mutate, rulesFile, { exclude: choice.drop, limitMs: Math.max(1000, limitMs - (Date.now() - started)), totalMs: limitMs });
+  if (second.problem) return { problem: second.problem };
+  return { result: second, notes: [note], estimateMs: choice.keptMs, notTested };
+}
+
 const shownPath = (stateDir: string, root: string) => join(stateDir, "mutants", `${createHash("sha1").update(realpathSync(root)).digest("hex").slice(0, 12)}.json`);
 
-export function runMutants(run: MutantRun): MutantReport {
-  const notes: string[] = [];
-  const notChecked = (why: string): MutantReport => ({ errors: [], notes: [`mutants not checked: ${why}`], shown: [] });
-  let rulesFile: string | undefined;
-  if (run.config.rules) {
-    rulesFile = join(realpathSync(run.root), run.config.rules);
-    if (!existsSync(rulesFile)) return { errors: [`.code-hygiene.json: mutants "rules" file ${run.config.rules} does not exist`], notes, shown: [] };
+function withLock<T>(stateDir: string, onBusy: (why: string) => T, work: () => T): T {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const lock = join(stateDir, "mutants.lock");
+  const busy = takeLock(lock);
+  if (busy) return onBusy(busy);
+  try {
+    return work();
+  } finally {
+    rmSync(lock, { force: true });
   }
+}
+
+const rulesPath = (run: MutantRun) => (run.config.rules ? join(realpathSync(run.root), run.config.rules) : undefined);
+const missingRules = (run: MutantRun) => `.code-hygiene.json: mutants "rules" file ${run.config.rules} does not exist`;
+const NO_TEST = 'set "mutants": { "test": "<a fast test command>" } in .code-hygiene.json (the tests that cover the changed code; each mutant runs it once)';
+
+export function runMutants(run: MutantRun): MutantReport {
+  const notChecked = (why: string): MutantReport => ({ errors: [], notes: [`mutants not checked: ${why}`], shown: [] });
+  const rulesFile = rulesPath(run);
+  if (rulesFile && !existsSync(rulesFile)) return { errors: [missingRules(run)], notes: [], shown: [] };
   const mutate = mutateTargets(run);
   if (!mutate.length) return { errors: [], notes: ["mutants: no TypeScript or JavaScript lines changed"], shown: [] };
-  if (!run.config.test) return notChecked('set "mutants": { "test": "<a fast test command>" } in .code-hygiene.json (the tests that cover the changed code; each mutant runs it once)');
-  mkdirSync(run.stateDir, { recursive: true, mode: 0o700 });
-  const lock = join(run.stateDir, "mutants.lock");
-  const busy = takeLock(lock);
-  if (busy) return notChecked(busy);
-  try {
-    const result = runStryker(run, mutate, rulesFile);
-    if (result.problem || !result.report) return notChecked(result.problem ?? "no report");
-    const { shown, summary } = summarize(result.report, run.root);
-    summary.seconds = result.seconds;
+  if (!run.config.test) return notChecked(NO_TEST);
+  return withLock(run.stateDir, notChecked, () => {
+    const notes: string[] = [];
+    const started = Date.now();
+    const budgeted = runWithinBudget(run, mutate, rulesFile);
+    if ("problem" in budgeted) return notChecked(budgeted.problem);
+    if (!budgeted.result.report) return notChecked("no report");
+    const { shown, summary } = summarize(budgeted.result.report, run.root);
+    summary.seconds = Math.round((Date.now() - started) / 1000);
+    if (budgeted.estimateMs !== undefined) summary.estimateSeconds = Math.round(budgeted.estimateMs / 1000);
+    if (budgeted.notTested) summary.notTested = budgeted.notTested;
+    notes.push(...budgeted.notes);
     mkdirSync(join(run.stateDir, "mutants"), { recursive: true, mode: 0o700 });
     writeFileSync(shownPath(run.stateDir, run.root), JSON.stringify({ root: run.root, time: new Date().toISOString(), shown }), { mode: 0o600 });
     if (summary.tested >= 3 && !summary.killed) notes.push(`mutants: no mutant was caught. Check that "${run.config.test}" really runs the tests that cover the changed code: a command that runs no test passes for every mutant`);
@@ -270,10 +347,47 @@ export function runMutants(run: MutantRun): MutantReport {
     else notes.push(`mutants: ${summary.survived} of ${summary.tested} survived on changed lines; ${shown.length} to answer, one per line (code-hygiene answer <id> killed | changed | not-useful <reason> [--why "<text>"])`);
     if (summary.ignored) notes.push(`mutants: ${summary.ignored} skipped by rules (${Object.entries(summary.ignoredByRule).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([k, n]) => `${k} ${n}`).join(", ")})`);
     notes.push(...shown.map(shownNote));
+    for (const [file, n] of Object.entries(summary.hiddenByFile)) notes.push(`mutants: ${n} more line${n === 1 ? "" : "s"} with survivors in ${file} ${n === 1 ? "is" : "are"} not shown (at most ${SHOWN_PER_FILE} per file, the most useful kinds first)`);
     return { errors: [], notes, shown, summary };
-  } finally {
-    rmSync(lock, { force: true });
+  });
+}
+
+function lineNow(run: MutantRun, m: Shown): number | undefined {
+  const path = join(run.root, m.file);
+  const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
+  const found = lines.flatMap((l, i) => (l.trim() === m.target.text ? [i + 1] : []));
+  return found.sort((a, b) => Math.abs(a - m.target.line) - Math.abs(b - m.target.line))[0];
+}
+
+function sameMutant(report: StrykerReport, run: MutantRun, m: Shown, line: number): StrykerMutant | undefined {
+  for (const [name, data] of Object.entries(report.files ?? {})) {
+    if ((isAbsolute(name) ? relative(run.root, name) : name) !== m.file) continue;
+    const lines = data.source.split("\n");
+    return data.mutants.find((x) => x.location.start.line === line && x.mutatorName === m.mutator && (x.replacement ?? "") === m.target.replacement && originalText(lines, x) === m.target.original);
   }
+  return undefined;
+}
+
+export function verifyKill(run: MutantRun, m: Shown): { checked?: KillCheck; error?: string } {
+  const line = lineNow(run, m);
+  if (line === undefined) return { error: `${m.file} no longer has the line \`${shorten(m.target.text)}\`; if you changed the code, answer changed` };
+  if (!run.config.test) return { error: `could not check: ${NO_TEST}` };
+  const bin = strykerBin(run.env);
+  if (!bin) return { error: `could not check: ${NO_STRYKER}` };
+  const rulesFile = rulesPath(run);
+  if (rulesFile && !existsSync(rulesFile)) return { error: missingRules(run) };
+  return withLock(run.stateDir, (busy) => ({ error: `could not check: ${busy}` }), () => {
+    const limitMs = timeLimitMs(run);
+    const tests = spawnSync("sh", ["-c", run.config.test!], { cwd: run.root, env: childEnv(run.env), encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: limitMs });
+    if (tests.error) return { error: `could not check: the test command did not finish: ${tests.error.message}` };
+    if (tests.status !== 0) return { error: `the tests fail on the current code (exit ${tests.status ?? tests.signal}); answer killed only when they pass: ${lastLines(`${tests.stdout}\n${tests.stderr}`)}` };
+    const r = runStryker(run, bin, [`${m.file}:${line}-${line}`], rulesFile, { exclude: [], limitMs, totalMs: limitMs });
+    if (r.problem || !r.report) return { error: `could not check: ${r.problem ?? "no report"}` };
+    const found = sameMutant(r.report, run, m, line);
+    if (!found) return { error: `Stryker made no such mutant on ${m.file}:${line} any more; if you changed the code, answer changed` };
+    if (!CAUGHT.has(found.status)) return { error: `the mutant still survives: no test fails with it. Answer killed only after a test you wrote fails with this mutant (${found.status})` };
+    return { checked: { line, status: found.status, testRuns: 2 } };
+  });
 }
 
 function shownNote(s: Shown): string {
@@ -294,7 +408,7 @@ export const MUTANTS_ADVICE =
 
 export type Answer = { record?: Record<string, unknown>; error?: string };
 
-export function answerMutant(args: string[], root: string, stateDir: string): Answer {
+export function answerMutant(args: string[], root: string, stateDir: string, verify: (m: Shown) => { checked?: KillCheck; error?: string }): Answer {
   const usage = 'usage: code-hygiene answer <id> killed | changed | not-useful <reason> [--why "<text>"]';
   const [id, answer, ...rest] = args;
   if (!id || !answer) return { error: usage };
@@ -315,7 +429,9 @@ export function answerMutant(args: string[], root: string, stateDir: string): An
   const last = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { shown: Shown[] }) : { shown: [] };
   const mutant = last.shown.find((s) => s.id === id);
   if (!mutant) return { error: `no mutant ${id} in the last --mutants run of this repo (run code-hygiene --mutants --staged or --base again)` };
-  return { record: { source: "code-hygiene answer", answer, ...(reason ? { reason } : {}), ...(why ? { why } : {}), mutant: { id: mutant.id, file: mutant.file, line: mutant.start, mutator: mutant.mutator, original: mutant.original, replacement: mutant.replacement } } };
+  const check = answer === "killed" ? verify(mutant) : {};
+  if (check.error) return { error: check.error };
+  return { record: { source: "code-hygiene answer", answer, ...(check.checked ? { checked: check.checked } : {}), ...(reason ? { reason } : {}), ...(why ? { why } : {}), mutant: { id: mutant.id, file: mutant.file, line: mutant.start, mutator: mutant.mutator, original: mutant.original, replacement: mutant.replacement } } };
 }
 
 type Tally = { useful: number; notUseful: number };

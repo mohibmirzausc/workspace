@@ -3,7 +3,7 @@ import { accessSync, appendFileSync, closeSync, constants, copyFileSync, existsS
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
 import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
-import { answerMutant, answersTable, type MutantConfig, type MutantReport, type MutantSummary, MUTANTS_ADVICE, mutantsVerdict, readMutantConfig, runMutants } from "./mutants.ts";
+import { answerMutant, answersTable, type KillCheck, type MutantConfig, type MutantReport, type MutantSummary, MUTANTS_ADVICE, mutantsVerdict, readMutantConfig, runMutants, verifyKill } from "./mutants.ts";
 
 export type Mode = "full" | "staged" | "base";
 export type Place = { file: string; start: number; end: number };
@@ -1012,12 +1012,22 @@ function answerMain(args: string[]): number {
     console.error(`error: ${(e as Error).message}`);
     return 2;
   }
-  const a = answerMutant(args, root, stateDir(process.env));
+  let config: RepoConfig;
+  try {
+    config = readRepoConfig(root);
+  } catch (e) {
+    console.error(`error: ${(e as Error).message}`);
+    return 2;
+  }
+  const run = { root, ranges: new Map(), skip: ignoredBy(config.ignore), env: process.env, config: config.mutants, stateDir: stateDir(process.env) };
+  const a = answerMutant(args, root, run.stateDir, (m) => verifyKill(run, m));
   if (a.error || !a.record) {
     console.error(a.error);
     return 2;
   }
   recordRun(a.record);
+  const checked = a.record.checked as KillCheck | undefined;
+  if (checked) console.log(`checked: the tests pass on the current code twice, and Stryker caught the mutant (${checked.status}) on ${(a.record.mutant as { file: string }).file}:${checked.line}`);
   console.log(`recorded: ${args[0]} ${args.slice(1).join(" ")}`);
   return 0;
 }
