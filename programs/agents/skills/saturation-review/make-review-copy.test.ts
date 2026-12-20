@@ -222,7 +222,29 @@ test("paths that differ only in letter case are refused", () => {
   const head = gitlinkCommit(f.repo, "100644", "readme", blob);
   const r = runCopy(f, base, head);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /differs from the commit: paths that differ only in letter case/);
+  assert.match(r.stderr, /the copy of head \([0-9a-f]+\) differs from the commit: paths that differ only in letter case/);
+  assert.match(r.stderr, /^< (README|readme)$/m);
+  assert.match(r.stderr, /pass one name of each clashing pair as an excluded path/);
+});
+
+test("a temp folder with a part the loop refuses, outside home, is refused", () => {
+  const f = fixture();
+  const tmp = join(f.root, "opt", "Src", "T");
+  mkdirSync(tmp, { recursive: true });
+  const r = spawnSync("bash", [script, f.repo, f.base, f.head, f.change], { encoding: "utf8", env: { ...process.env, TMPDIR: tmp } });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /has a part named src, \.pi, memory or \.worktrees/);
+  assert.deepEqual(readdirSync(tmp), []);
+});
+
+test("a shallow clone whose base is cut off is told to fetch more history", () => {
+  const f = fixture();
+  const clone = join(f.root, "shallow");
+  execFileSync("git", ["clone", "-q", "--depth", "1", `file://${f.repo}`, clone]);
+  execFileSync("git", ["-C", clone, "fetch", "-q", "--depth", "1", "origin", f.base]);
+  const r = spawnSync("bash", [script, clone, f.base, "HEAD", f.change], { encoding: "utf8" });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /share no history in this shallow clone: fetch more history/);
 });
 
 test("the source repo's config, attributes and hooks change neither the copy nor the diff", () => {

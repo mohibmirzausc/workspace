@@ -27,7 +27,7 @@ const reviewers = askedReviewers.map((r) => ({
   model: r.model ?? args.model,
 }));
 
-const MODEL = /^[a-z0-9-]+\/[A-Za-z0-9._-]+(:(off|minimal|low|medium|high|xhigh|max))?$/;
+const MODEL = /^[a-z0-9_-]+\/[A-Za-z0-9._-]+(?:[/:][A-Za-z0-9._-]+)*$/;
 
 function isCount(n) {
   return Number.isInteger(n) && n >= 1;
@@ -61,11 +61,11 @@ function checkArgs() {
   }
   const runModel = args.model !== undefined || reviewers.some((r) => r.model === undefined);
   if (runModel && (typeof args.model !== "string" || !MODEL.test(args.model))) {
-    throw new Error('args.model is required: the reviewers\' model as provider/id with an optional :thinking level, such as "anthropic/claude-sonnet-5-5" (`pi --list-models` lists them; SKILL.md says how to choose)');
+    throw new Error('args.model is required: the reviewers\' model as provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-sonnet-5-5" (`pi --list-models` lists them; SKILL.md says how to choose)');
   }
   for (const r of reviewers) {
     if (typeof r.name !== "string" || !/^[A-Za-z0-9_-]+$/.test(r.name)) throw new Error("every reviewer needs a name made of letters, digits, - or _");
-    if (typeof r.model !== "string" || !MODEL.test(r.model)) throw new Error(`reviewer ${r.name}: model must be provider/id with an optional :thinking level, such as "anthropic/claude-haiku-5-5"`);
+    if (typeof r.model !== "string" || !MODEL.test(r.model)) throw new Error(`reviewer ${r.name}: model must be provider/id, optionally followed by a thinking level such as :low, for example "anthropic/claude-haiku-5-5"`);
     if (r.lens !== undefined && !Object.hasOwn(LENSES, r.lens)) throw new Error(`unknown lens ${r.lens}; use one of ${Object.keys(LENSES).join(", ")}`);
     if (!isCount(r.quietRoundsToStop)) throw new Error(`reviewer ${r.name}: quietRoundsToStop must be a whole number of at least 1`);
     if (!isCount(r.maxRounds) || r.maxRounds < r.quietRoundsToStop) throw new Error(`reviewer ${r.name}: maxRounds must be a whole number of at least quietRoundsToStop`);
@@ -130,8 +130,8 @@ function isFinding(f) {
   return f !== null && typeof f === "object" && SEVERITIES.has(f.severity);
 }
 
-function missing(failure) {
-  return { kind: "missing", findings: [], high: 0, failure };
+function missing(failure, discarded) {
+  return { kind: "missing", findings: [], high: 0, failure, ...(discarded?.length ? { discarded } : {}) };
 }
 
 function classify(result) {
@@ -139,7 +139,12 @@ function classify(result) {
   if (!out) return missing(result?.error ?? "no structured output");
   if (out.status === "blocked") return missing(`blocked: ${out.blockedReason ?? "no reason given"}`);
   if (out.status !== "reviewed" || !Array.isArray(out.findings)) return missing("structured output without status reviewed and a findings list");
-  if (out.readToken !== readToken) return missing("wrong or no readToken: the reviewer did not read READ-TOKEN in the review folder");
+  if (String(out.readToken ?? "").trim().toLowerCase() !== readToken) {
+    return missing(
+      "wrong or no readToken: the reviewer did not return the content of READ-TOKEN, or args.readToken is not the content of <reviewFolder>/READ-TOKEN (check it when every reviewer fails this way)",
+      out.findings,
+    );
+  }
   if (!out.findings.every(isFinding)) return missing("a finding is not an object with severity critical, major, minor or nit");
   const high = out.findings.filter((f) => HIGH.has(f.severity)).length;
   return { kind: high === 0 ? "quiet" : "productive", findings: out.findings, high };
@@ -157,6 +162,7 @@ function nextState(reviewer, state, round, result, outcome) {
     streakAfter: streak,
     runId: result?.runId,
     failure: outcome.failure,
+    ...(outcome.discarded ? { discarded: outcome.discarded } : {}),
   };
   return {
     round,

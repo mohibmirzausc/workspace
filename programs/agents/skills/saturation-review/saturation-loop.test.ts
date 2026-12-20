@@ -135,7 +135,9 @@ for (const [name, args, error] of [
   ["a reviewer name that is a number", { reviewers: [{ name: 1 }] }, /needs a name made of/],
   ["no model", { model: undefined }, /args\.model is required: .*pi --list-models/],
   ["a model without a provider", { model: "claude-sonnet-5-5" }, /args\.model is required/],
-  ["a model with an unknown thinking level", { model: "anthropic/claude-sonnet-5-5:huge" }, /args\.model is required/],
+  ["a model with a space", { model: "anthropic/claude sonnet" }, /args\.model is required/],
+  ["a model with an empty id", { model: "anthropic/" }, /args\.model is required/],
+  ["a model with a trailing colon", { model: "anthropic/claude-sonnet-5-5:" }, /args\.model is required/],
   ["a run model given but not valid while every reviewer has one", { model: "x", reviewers: [{ name: "a", model: "anthropic/claude-haiku-5-5" }] }, /args\.model is required/],
   ["a reviewer model that is not valid", { reviewers: [{ name: "a", model: "haiku" }] }, /reviewer a: model must be provider\/id/],
   ["a review folder with a newline", { reviewFolder: "/tmp/x\n/saturation-review.Ab12Cd" }, /reviewFolder must be/],
@@ -246,8 +248,26 @@ test("a round without the review folder's read token is unusable, never quiet", 
   const r = result.reviewers[0];
   assert.equal(r.stop, "failing");
   assert.equal(r.missingRounds, 3);
-  assert.match(r.perRound[0].failure, /did not read READ-TOKEN/);
+  assert.match(r.perRound[0].failure, /did not return the content of READ-TOKEN, or args\.readToken is not/);
+  assert.equal(r.perRound[0].discarded, undefined);
 });
+
+test("a token with spaces or capitals still counts, and a wrong token keeps the round's findings aside", async () => {
+  const { result } = await runLoop({ deep: [{ findings: [high()], readToken: ` ${TOKEN.toUpperCase()}\n` }, { findings: [high("lost")], readToken: "ffffffffffffffff" }, round(), round()] });
+  const r = result.reviewers[0];
+  assert.equal(r.perRound[0].kind, "productive");
+  assert.equal(r.perRound[1].kind, "missing");
+  assert.deepEqual(r.perRound[1].discarded.map((f: Finding) => f.title), ["lost"]);
+  assert.equal(r.perRound[0].discarded, undefined);
+  assert.deepEqual(r.findings.map((f: Finding) => f.title), ["bug"]);
+});
+
+for (const model of ["openrouter/anthropic/claude-sonnet-4", "openrouter/meta-llama/llama-3:free", "ollama/llama3:8b", "google_vertex/gemini-2.5-pro", "anthropic/claude-haiku-5-5:low"]) {
+  test(`the model id ${model} is accepted`, async () => {
+    const { launches } = await runLoop({}, { model, quietRoundsToStop: 1, maxRounds: 1, reviewers: [{ name: "a" }] });
+    assert.equal(launches[0].model, model);
+  });
+}
 
 test("a severity outside the schema makes the round unusable", async () => {
   const { result } = await runLoop({ deep: [round({ ...high(), severity: "high" }), round(), round()] });
