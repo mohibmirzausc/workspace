@@ -314,13 +314,13 @@ describe("code-hygiene --mutants", () => {
   });
 
   it("skips a file name with braces and a comma, which Stryker cannot take with a line range, and says so", () => {
-    const dir = repo({ "src/{x,y}.ts": BASE_SRC, "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
-    write(dir, { "src/{x,y}.ts": CHANGED_SRC, "src/a.ts": CHANGED_SRC });
+    const dir = repo({ "src/{x,y}.ts": BASE_SRC, "src/{a{b},c}.ts": BASE_SRC, "src/x}{,y.ts": BASE_SRC, "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/{x,y}.ts": CHANGED_SRC, "src/{a{b},c}.ts": CHANGED_SRC, "src/x}{,y.ts": CHANGED_SRC, "src/a.ts": CHANGED_SRC });
     git(dir, "add", "-A");
     const { bin, seen } = fakeStryker(strykerJson(dir, [], { "src/a.ts": CHANGED_SRC }));
     const r = cliWith({ CODE_HYGIENE_STRYKER: bin }, dir, "--mutants", "--staged");
-    assert.deepEqual(JSON.parse(readFileSync(seen, "utf8")).config.mutate, ["src/a.ts:2-2"]);
-    assert.ok(notes(r.stdout).includes("mutants not checked for src/{x,y}.ts: Stryker cannot take a line range for a file name with braces and a comma"), r.stdout);
+    assert.deepEqual(JSON.parse(readFileSync(seen, "utf8")).config.mutate, ["src/a.ts:2-2", "src/x[}][{],y.ts:2-2"]);
+    for (const file of ["src/{x,y}.ts", "src/{a{b},c}.ts"]) assert.ok(notes(r.stdout).includes(`mutants not checked for ${file}: Stryker cannot take a line range for a file name with braces and a comma`), r.stdout);
   });
 
   it("shows no mutants from files outside the changed lines, even when Stryker reports them", () => {
@@ -657,23 +657,40 @@ describe("code-hygiene answer", () => {
     assert.match(r.stderr, /src\/a\.ts no longer has `\{ return 0; \}`; if this mutant made you change the code, answer changed/);
   });
 
-  it("asks for a new id when the saved mutant comes from an older code-hygiene without block copies", () => {
+  it("checks an id saved before the lines above were kept, when its code has a single copy", () => {
     const { dir, state, id } = shownRun();
     const file = join(state, "mutants", readdirSync(join(state, "mutants"))[0]!);
     const saved = JSON.parse(readFileSync(file, "utf8")) as { shown: { target: Record<string, unknown> }[] };
-    for (const m of saved.shown) {
-      delete m.target.copy;
-      delete m.target.copies;
-    }
+    for (const m of saved.shown) delete m.target.above;
     writeFileSync(file, JSON.stringify(saved));
     const fake = fakeStryker(strykerJson(dir, target("Killed"), { "src/a.ts": CHANGED_SRC }));
     const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fake.calls().length, 1);
+  });
+
+  it("refuses an old id whose code now has identical copies", () => {
+    const fn = (name: string) => `export function ${name}(x: number) {\n  if (x) {\n    return 1;\n  } else {\n    return 0;\n  }\n}\n`;
+    const before = fn("f") + fn("g");
+    const dir = repo({ "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/a.ts": before });
+    git(dir, "add", "-A");
+    const elseBlock = (line: number, status: string) => ({ file: "src/a.ts", line, col: 10, endLine: line + 2, endCol: 4, mutator: "BlockStatement", replacement: "{}", status });
+    const state = scratch("mutants-state-");
+    const run = cliWith({ CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Survived")], { "src/a.ts": before })).bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
+    const id = /mutant (m[0-9a-f]{7}): src\/a\.ts:11/.exec(run.stdout)![1]!;
+    const file = join(state, "mutants", readdirSync(join(state, "mutants"))[0]!);
+    const saved = JSON.parse(readFileSync(file, "utf8")) as { shown: { target: Record<string, unknown> }[] };
+    for (const m of saved.shown) delete m.target.above;
+    writeFileSync(file, JSON.stringify(saved));
+    const fake = fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Killed")], { "src/a.ts": before }));
+    const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
     assert.equal(r.status, 2, r.stdout);
-    assert.match(r.stderr, /this id was saved by an older code-hygiene; run --mutants again for a new id/);
+    assert.match(r.stderr, /this id was saved by an older code-hygiene, and src\/a\.ts has 2 copies of `\{ return 0; \}`/);
     assert.equal(fake.calls().length, 0);
   });
 
-  it("refuses when the number of identical blocks changed, since the shown one cannot be told apart", () => {
+  it("refuses when no copy of the block has the same lines above it as when it was shown", () => {
     const fn = (name: string, b: number) => `export function ${name}(x: number) {\n  if (x) {\n    return 1;\n  } else {\n    return ${b};\n  }\n}\n`;
     const before = fn("f", 0) + fn("g", 0);
     const dir = repo({ "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
@@ -688,8 +705,62 @@ describe("code-hygiene answer", () => {
     const fake = fakeStryker(strykerJson(dir, [elseBlock(4, "Killed")], { "src/a.ts": after }));
     const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
     assert.equal(r.status, 2, r.stdout);
-    assert.match(r.stderr, /src\/a\.ts has 1 copy of `\{ return 0; \}` now \(2 when it was shown\)/);
+    assert.match(r.stderr, /src\/a\.ts has `\{ return 0; \}` only where the lines just above it differ from when it was shown/);
     assert.equal(fake.calls().length, 0, "nothing to send to Stryker");
+  });
+
+  it("finds the shown block by the lines above it when another copy changed and a new copy was added", () => {
+    const fn = (name: string, b: number) => `export function ${name}(x: number) {\n  if (x) {\n    return 1;\n  } else {\n    return ${b};\n  }\n}\n`;
+    const before = fn("f", 0) + fn("g", 0);
+    const dir = repo({ "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/a.ts": before });
+    git(dir, "add", "-A");
+    const elseBlock = (line: number, status: string) => ({ file: "src/a.ts", line, col: 10, endLine: line + 2, endCol: 4, mutator: "BlockStatement", replacement: "{}", status });
+    const state = scratch("mutants-state-");
+    const run = cliWith({ CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Survived")], { "src/a.ts": before })).bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
+    const id = /mutant (m[0-9a-f]{7}): src\/a\.ts:11/.exec(run.stdout)![1]!;
+    const after = fn("f", 5) + fn("g", 0) + fn("h", 0);
+    write(dir, { "src/a.ts": after });
+    const fake = fakeStryker(strykerJson(dir, [elseBlock(11, "Survived"), elseBlock(18, "Killed")], { "src/a.ts": after }));
+    const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /the mutant on src\/a\.ts:11 still survives/);
+    assert.deepEqual((fake.calls()[0]!.config as { mutate: string[] }).mutate, ["src/a.ts:11-13"]);
+  });
+
+  it("follows the shown block when identical blocks swap places", () => {
+    const fn = (name: string) => `export function ${name}(x: number) {\n  if (x) {\n    return 1;\n  } else {\n    return 0;\n  }\n}\n`;
+    const dir = repo({ "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/a.ts": fn("f") + fn("g") });
+    git(dir, "add", "-A");
+    const elseBlock = (line: number, status: string) => ({ file: "src/a.ts", line, col: 10, endLine: line + 2, endCol: 4, mutator: "BlockStatement", replacement: "{}", status });
+    const state = scratch("mutants-state-");
+    const run = cliWith({ CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Survived")], { "src/a.ts": fn("f") + fn("g") })).bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
+    const id = /mutant (m[0-9a-f]{7}): src\/a\.ts:11/.exec(run.stdout)![1]!;
+    const swapped = fn("g").replace("return 1;\n", "return 1;\n\n") + fn("f");
+    write(dir, { "src/a.ts": swapped });
+    const fake = fakeStryker(strykerJson(dir, [elseBlock(5, "Survived"), elseBlock(12, "Killed")], { "src/a.ts": swapped }));
+    const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /the mutant on src\/a\.ts:5 \(shown as line 11; the code moved\) still survives/);
+    assert.deepEqual((fake.calls()[0]!.config as { mutate: string[] }).mutate, ["src/a.ts:5-7"], "a blank line above the block does not count");
+  });
+
+  it("refuses when identical copies also have identical lines above them", () => {
+    const fn = `export function f(x: number) {\n  if (x) {\n    return 1;\n  } else {\n    return 0;\n  }\n}\n`;
+    const dir = repo({ "src/a.ts": BASE_SRC, ".code-hygiene.json": JSON.stringify({ mutants: { test: "true" } }) });
+    write(dir, { "src/a.ts": fn + fn });
+    git(dir, "add", "-A");
+    const elseBlock = (line: number, status: string) => ({ file: "src/a.ts", line, col: 10, endLine: line + 2, endCol: 4, mutator: "BlockStatement", replacement: "{}", status });
+    const state = scratch("mutants-state-");
+    const run = cliWith({ CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Survived")], { "src/a.ts": fn + fn })).bin, CODE_HYGIENE_STATE: state }, dir, "--mutants", "--staged");
+    const id = /mutant (m[0-9a-f]{7}): src\/a\.ts:11/.exec(run.stdout)![1]!;
+    const fake = fakeStryker(strykerJson(dir, [elseBlock(4, "Killed"), elseBlock(11, "Survived")], { "src/a.ts": fn + fn }));
+    const r = cliWith({ CODE_HYGIENE_STATE: state, CODE_HYGIENE_STRYKER: fake.bin }, dir, "answer", id, "killed");
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /src\/a\.ts has 2 copies of `\{ return 0; \}` with the same lines above them/);
+    assert.match(r.stderr, /if it no longer shows it, your test already catches it and there is nothing to answer/);
+    assert.equal(fake.calls().length, 0);
   });
 
   it("checks the same copy of a mutant that appears twice on one line", () => {
@@ -731,7 +802,7 @@ describe("code-hygiene answer", () => {
     const dir = changedRepo();
     refused(/the mutant on src\/a\.ts:2 still survives: no test in `true` fails with it\. Check that your test is in that command and asserts the result this line affects\. After 3 tries, answer not-useful <reason>/, { CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, target("Survived"), { "src/a.ts": CHANGED_SRC })).bin });
     refused(/the tests fail on the current code \(exit 1\); fix them, then answer killed\. Run `false` to see the failure/, { CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, target("Killed"), { "src/a.ts": CHANGED_SRC })).bin }, "false");
-    refused(/src\/a\.ts no longer has the line `if \(x > 0\) return 1;`; if this mutant made you change the code, answer changed; otherwise run --mutants again for a new id/, { CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [], { "src/a.ts": BASE_SRC })).bin }, "true", BASE_SRC);
+    refused(/src\/a\.ts no longer has the line `if \(x > 0\) return 1;`; if this mutant made you change the code, answer changed; otherwise run --mutants again: if it shows this mutant again, answer the id it gives/, { CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [], { "src/a.ts": BASE_SRC })).bin }, "true", BASE_SRC);
     refused(/Stryker made no such mutant in `x > 0` any more \(checked src\/a\.ts line 2\)/, { CODE_HYGIENE_STRYKER: fakeStryker(strykerJson(dir, [], { "src/a.ts": CHANGED_SRC })).bin });
     refused(/could not check: Stryker exited with 1/, { CODE_HYGIENE_STRYKER: fakeStryker({ exit: 1, output: "boom\n" }).bin });
   });

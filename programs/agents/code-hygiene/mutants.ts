@@ -10,7 +10,7 @@ export type Ranges = Map<string, [number, number][]>;
 export type MutantConfig = { test?: string; disable: string[]; rules?: string; timeoutMinutes: number; budgetMinutes: number; workers: number };
 export type StrykerMutant = { id: string; mutatorName: string; replacement?: string; status: string; statusReason?: string; location: { start: { line: number; column: number }; end: { line: number; column: number } } };
 export type StrykerReport = { files: Record<string, { source: string; mutants: StrykerMutant[] }> };
-export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean; target: { line: number; endLine?: number; column?: number; span?: string; copy?: number; copies?: number; text: string; original: string; replacement: string } };
+export type Shown = { id: string; file: string; start: number; end: number; mutator: string; original: string; replacement: string; survived: number; total: number; allSurvived: boolean; target: { line: number; endLine?: number; column?: number; span?: string; above?: string; copies?: number; text: string; original: string; replacement: string } };
 export type KillCheck = { line: number; status: string; testRuns: number };
 export type MutantSummary = { tested: number; killed: number; survived: number; ignored: number; byMutator: Record<string, { killed: number; survived: number }>; ignoredByRule: Record<string, number>; shown: number; hiddenByFile: Record<string, number>; seconds?: number; estimateSeconds?: number; notTested?: Record<string, number> };
 export type MutantReport = { errors: string[]; notes: string[]; shown: Shown[]; summary?: MutantSummary };
@@ -101,6 +101,12 @@ function blockCopies(lines: string[], text: string, extra: number, span: string)
   return found;
 }
 
+const ABOVE_LINES = 3;
+
+function linesAbove(lines: string[], line: number): string {
+  return lines.slice(0, line - 1).map((l) => l.trim()).filter(Boolean).slice(-ABOVE_LINES).join("\n");
+}
+
 function mutantId(file: string, lineText: string, m: StrykerMutant, original: string, copy: number): string {
   const key = [file, lineText.trim(), m.mutatorName, original, m.replacement ?? "", ...(copy ? [String(copy)] : [])].join("\0");
   return `m${createHash("sha1").update(key).digest("hex").slice(0, 7)}`;
@@ -142,7 +148,7 @@ function shownFor(file: string, lines: string[], group: Line[]): Shown {
   const lineText = lines[at - 1] ?? "";
   const copy = lines.slice(0, at - 1).filter((l) => l.trim() === lineText.trim()).length;
   const span = spanText(lines, pick);
-  const blocks = blockCopies(lines, lineText.trim(), pick.location.end.line - at, span);
+  const copies = blockCopies(lines, lineText.trim(), pick.location.end.line - at, span).length;
   return {
     id: mutantId(file, lineText, pick, original, copy),
     file,
@@ -154,7 +160,7 @@ function shownFor(file: string, lines: string[], group: Line[]): Shown {
     survived: live.length,
     total,
     allSurvived: live.length === total,
-    target: { line: at, endLine: pick.location.end.line, column: pick.location.start.column - indent(lineText), span, copy: blocks.indexOf(at), copies: blocks.length, text: lineText.trim(), original, replacement: pick.replacement ?? "" },
+    target: { line: at, endLine: pick.location.end.line, column: pick.location.start.column - indent(lineText), span, above: linesAbove(lines, at), copies, text: lineText.trim(), original, replacement: pick.replacement ?? "" },
   };
 }
 
@@ -197,7 +203,7 @@ export function summarize(report: StrykerReport, root: string, ranges?: Ranges):
   return { shown, summary };
 }
 
-const BRACE_LIST = /\{[^}]*,/;
+const BRACE_LIST = /\{.*,.*\}/;
 
 function mutateTargets(run: MutantRun): { mutate: string[]; unsupported: string[] } {
   const mutate: string[] = [];
@@ -365,7 +371,11 @@ type Budgeted = { result: StrykerResult; notes: string[]; estimateMs?: number; n
 
 const NO_STRYKER = "CODE_HYGIENE_STRYKER is not set to an absolute path (the code-hygiene wrapper sets it; ask the user to run ~/src/workspace/install.sh)";
 const strykerBin = (env: NodeJS.ProcessEnv) => (env.CODE_HYGIENE_STRYKER && isAbsolute(env.CODE_HYGIENE_STRYKER) ? env.CODE_HYGIENE_STRYKER : undefined);
-const timeLimitMs = (run: MutantRun) => Number(run.env.CODE_HYGIENE_MUTANT_TIMEOUT_MS) || run.config.timeoutMinutes * 60_000;
+const MAX_LIMIT_MS = 240 * 60_000;
+const timeLimitMs = (run: MutantRun) => {
+  const fromEnv = Number(run.env.CODE_HYGIENE_MUTANT_TIMEOUT_MS);
+  return Math.min(fromEnv > 0 ? fromEnv : run.config.timeoutMinutes * 60_000, MAX_LIMIT_MS);
+};
 
 function runWithinBudget(run: MutantRun, mutate: string[], rulesFile: string | undefined): Budgeted | { problem: string } {
   const bin = strykerBin(run.env);
@@ -398,7 +408,7 @@ function runWithinBudget(run: MutantRun, mutate: string[], rulesFile: string | u
 const shownPath = (stateDir: string, root: string) => join(stateDir, "mutants", `${createHash("sha1").update(realpathSync(root)).digest("hex").slice(0, 12)}.json`);
 
 const LOCK_GRACE_MS = 60_000;
-const MAX_HOLD_MS = 2 * 240 * 60_000 + LOCK_GRACE_MS;
+const MAX_HOLD_MS = 2 * MAX_LIMIT_MS + LOCK_GRACE_MS;
 
 function withLock<T>(run: MutantRun, holdMs: number, onBusy: (why: string) => T, work: () => T): T {
   try {
@@ -476,18 +486,24 @@ export function runMutants(run: MutantRun): MutantReport {
   });
 }
 
+const RETRY = "if this mutant made you change the code, answer changed; otherwise run --mutants again: if it shows this mutant again, answer the id it gives; if it no longer shows it, your test already catches it and there is nothing to answer";
+
 function linesNow(run: MutantRun, m: Shown): { lines: number[] } | { error: string } {
   const path = join(run.root, m.file);
   const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
-  const retry = "if this mutant made you change the code, answer changed; otherwise run --mutants again for a new id";
-  const { span, copy, copies } = m.target;
-  if (!lines.some((l) => l.trim() === m.target.text)) return { error: `${m.file} no longer has the line \`${shorten(m.target.text)}\`; ${retry}` };
-  if (span === undefined || copy === undefined || copies === undefined) return { error: "this id was saved by an older code-hygiene; run --mutants again for a new id" };
+  const { span, above, copies } = m.target;
+  if (!lines.some((l) => l.trim() === m.target.text)) return { error: `${m.file} no longer has the line \`${shorten(m.target.text)}\`; ${RETRY}` };
+  if (span === undefined) return { error: `this id was saved by an older code-hygiene; ${RETRY}` };
   const extra = Math.max(0, (m.target.endLine ?? m.target.line) - m.target.line);
   const blocks = blockCopies(lines, m.target.text, extra, span);
-  if (!blocks.length) return { error: `${m.file} no longer has \`${shorten(span)}\`; ${retry}` };
-  if (blocks.length !== copies) return { error: `${m.file} has ${blocks.length} ${blocks.length === 1 ? "copy" : "copies"} of \`${shorten(span)}\` now (${copies} when it was shown), so the shown one cannot be told apart; ${retry}` };
-  return { lines: [blocks[copy]!] };
+  const code = `\`${shorten(span)}\``;
+  if (!blocks.length) return { error: `${m.file} no longer has ${code}; ${RETRY}` };
+  if (blocks.length === 1 && (above === undefined || copies === 1)) return { lines: blocks };
+  if (above === undefined) return { error: `this id was saved by an older code-hygiene, and ${m.file} has ${blocks.length} copies of ${code}, so the shown one cannot be told apart; ${RETRY}` };
+  const same = blocks.filter((l) => linesAbove(lines, l) === above);
+  if (same.length === 1) return { lines: same };
+  if (!same.length) return { error: `${m.file} has ${code} only where the lines just above it differ from when it was shown, so the shown one cannot be told apart; ${RETRY}` };
+  return { error: `${m.file} has ${same.length} copies of ${code} with the same lines above them, so the shown one cannot be told apart; ${RETRY}` };
 }
 
 function sameMutant(report: StrykerReport, run: MutantRun, m: Shown, candidates: number[]): { mutant: StrykerMutant; line: number } | undefined {
@@ -526,7 +542,7 @@ export function verifyKill(run: MutantRun, m: Shown): { checked?: KillCheck; err
     const r = runStryker(run, bin, entries, rulesFile, { exclude, limitMs, totalMs: limitMs });
     if (r.problem || !r.report) return { error: `could not check: ${r.problem ?? "no report"}` };
     const found = sameMutant(r.report, run, m, candidates);
-    if (!found) return { error: `Stryker made no such mutant in \`${shorten(m.target.span ?? m.target.text)}\` any more (checked ${m.file} line${candidates.length === 1 ? "" : "s"} ${candidates.join(", ")}); if this mutant made you change the code, answer changed; otherwise run --mutants again for a new id` };
+    if (!found) return { error: `Stryker made no such mutant in \`${shorten(m.target.span ?? m.target.text)}\` any more (checked ${m.file} line${candidates.length === 1 ? "" : "s"} ${candidates.join(", ")}); ${RETRY}` };
     const moved = found.line !== m.target.line ? ` (shown as line ${m.target.line}; the code moved)` : "";
     if (!CAUGHT.has(found.mutant.status)) return { error: `the mutant on ${m.file}:${found.line}${moved} still survives: no test in \`${run.config.test}\` fails with it. Check that your test is in that command and asserts the result this line affects. After 3 tries, answer not-useful <reason> (${found.mutant.status})` };
     return { checked: { line: found.line, status: found.mutant.status, testRuns: 2 } };
