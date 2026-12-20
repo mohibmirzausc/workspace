@@ -36,6 +36,9 @@ for shared in ${memory_home:+"$memory_home"} "$(resolved "$HOME/src")" "$(resolv
     "$(lower "$shared")"/*) fail "refusing review folder inside a shared tree: $parent" ;;
   esac
 done
+case "$(lower "/$parent/")" in
+  */src/* | */.pi/* | */memory/* | */.worktrees/*) fail "refusing review folder inside a shared tree: $parent has a part named src, .pi, memory or .worktrees, which the loop refuses; set TMPDIR to another folder" ;;
+esac
 
 top=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || fail "$repo is not a git repository"
 common=$(cd "$(git -C "$top" rev-parse --path-format=absolute --git-common-dir)" && pwd -P)
@@ -44,7 +47,10 @@ base_tip=$(git -C "$top" rev-parse --verify --quiet "$base^{commit}") || fail "n
 
 look() { git -C "$top" "$@"; }
 
-base_sha=$(look merge-base "$base_tip" "$head_sha") || fail "$base and $head share no history"
+if ! base_sha=$(look merge-base "$base_tip" "$head_sha"); then
+  [ "$(look rev-parse --is-shallow-repository)" != true ] || fail "$base and $head share no history in this shallow clone: fetch more history (git -C $top fetch --deepen=<n>) until they connect"
+  fail "$base and $head share no history"
+fi
 [ "$base_sha" != "$head_sha" ] || fail "base already contains head, so the change is empty"
 
 holds_memory() {
@@ -100,6 +106,12 @@ mkdir -p "$tree"
 export GIT_AUTHOR_NAME=review GIT_AUTHOR_EMAIL=review@localhost GIT_COMMITTER_NAME=review GIT_COMMITTER_EMAIL=review@localhost
 export GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z
 
+clash() {
+  echo "make-review-copy: the copy of $2 ($1) differs from the commit: paths that differ only in letter case or Unicode form cannot sit side by side in a macOS folder. Paths in only one of them (< commit, > copy):" >&2
+  diff <(files_of --name-only "$empty_tree" "$1" -- "${pathspec[@]}" | LC_ALL=C sort) <(git -C "$tree" ls-files | LC_ALL=C sort) | grep "^[<>]" | head -20 >&2 || true
+  fail "pass one name of each clashing pair as an excluded path, or make the copy on a case-sensitive volume"
+}
+
 snapshot() {
   git -C "$tree" read-tree --empty
   git -C "$tree" clean -ffdxq
@@ -109,8 +121,7 @@ snapshot() {
   fi
   git -C "$tree" add -A -f
   git -C "$tree" commit -q --allow-empty --no-verify --no-gpg-sign -m "$2"
-  [ "$(git -C "$tree" rev-parse "HEAD^{tree}")" = "$(filtered_tree "$1")" ] ||
-    fail "the copy of $1 differs from the commit: paths that differ only in letter case or Unicode form cannot sit side by side in a macOS folder"
+  [ "$(git -C "$tree" rev-parse "HEAD^{tree}")" = "$(filtered_tree "$1")" ] || clash "$1" "$2"
 }
 
 git -C "$tree" init -q --template= -b review

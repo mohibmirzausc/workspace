@@ -96,10 +96,19 @@ It refuses, with exit 1 and a message, when:
 - base or head holds a submodule entry;
 - the copy's tree would differ from the commit's, for example because two paths differ only in letter case or
   Unicode form and cannot sit side by side in a macOS folder;
-- `$TMPDIR` is inside `~/src`, `~/.pi` or the memory folder (in any letter case).
+- `$TMPDIR` is inside `~/src`, `~/.pi` or the memory folder, or has a part named `src`, `.pi`, `memory` or
+  `.worktrees` (in any letter case), which the loop would refuse;
+- base and head share no history in a shallow clone: fetch more history first.
 
-The folder stays after the run. It is in the system temp folder, which macOS clears; delete it yourself only if you
-must.
+When the copy differs from a commit, the script lists the paths that are in only one of them. Pass one name of each
+clashing pair as an excluded path, or make the copy on a case-sensitive volume.
+
+Symlinks are copied as they are in the commit, also when they point outside the tree. The reviewer sandbox refuses
+reads through them (`memory-block.test.ts` checks a symlink to the memory folder).
+
+The folder stays after the run, and so does a small `saturation-source.XXXXXX` folder next to it (it holds only a
+link to the source repo's objects). Both are in the system temp folder, which macOS clears; delete them yourself only
+if you must.
 
 ## 3. Choose the model, K and maxRounds
 
@@ -109,7 +118,8 @@ them.
 ### The model
 
 `model` is the reviewers' model as `provider/id`, with an optional thinking level after a colon
-(`anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5:low`). `pi --list-models` lists the models. Every round
+(`anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-5-5:low`). The id may hold `/` and `:` itself
+(`openrouter/meta-llama/llama-3:free`). Every round
 of every reviewer is one child on this model, so the model sets most of the run's cost. Without `model`, the children
 would run on your own session's model, which is often the most expensive one; the loop refuses that.
 
@@ -119,6 +129,16 @@ would run on your own session's model, which is often the most expensive one; th
 
 A reviewer may set its own `model`, which wins over the run's: for example a capable model for `security` and a
 small one for `agent-use`. When every reviewer has its own `model`, the run's `model` is optional.
+
+The reviewer agent sets `thinking: high`. A bare `provider/id` keeps it; a suffix such as `:low` or `:medium` replaces
+it (pi-subagents: the suffix overrides the agent's thinking default). Lower thinking costs less.
+
+Check the model before you start: the loop checks only the form of the id. An unknown id fails when each child
+starts, so every reviewer ends `failing` after `maxMissingInARow` rounds:
+
+```bash
+pi --list-models | grep -w '<id without the provider>'
+```
 
 ### K and maxRounds
 
@@ -190,7 +210,7 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
     missingRounds,             rounds with no usable result, in a row or not
     firstQuietRound,           null if no round was quiet
     highAfterFirstQuiet,       ids of high findings found after the first quiet round
-    perRound: [{ round, kind, newFindings, newHigh, streakAfter, runId, failure }],
+    perRound: [{ round, kind, newFindings, newHigh, streakAfter, runId, failure, discarded? }],
     findings: [{ id, round, title, severity, location, issue, evidence, suggestedFix? }]
   }]
 }
@@ -205,6 +225,8 @@ toolchains, writes only a scratch folder, and has no network and no `MEM_*` vari
   or reported one again in new words.
 - `kind` is `quiet`, `productive` (at least one new high finding) or `missing` (no usable result: the child failed,
   was blocked, or gave no structured output). `failure` says why, for `missing` rounds only.
+- A round with the wrong `readToken` is `missing`, and its findings are kept aside in `discarded`, not counted. If every
+  reviewer fails this way, the `readToken` you passed is probably wrong: compare it with `<reviewFolder>/READ-TOKEN`.
 
 The four lenses look at the same change, so their findings overlap. Merge duplicates before you count or report
 them.
