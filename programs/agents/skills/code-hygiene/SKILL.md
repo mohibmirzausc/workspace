@@ -107,9 +107,17 @@ Rules for the answers:
 - A "not-useful" answer with a true reason is as good as a test. Do not write a test only to make a mutant go away.
 - A test that kills a mutant must assert the behaviour the code should have, not only what it does now. If the
   current behaviour looks wrong, tell the user (or say so in the PR) instead of locking it in with a test.
-- `equivalent` means no test through the code's normal inputs can tell the mutant from the original. Replacing
-  built-ins or mocking library methods does not count. Give the reason in one line with `--why`; code-hygiene
-  refuses `equivalent` without it.
+- `equivalent` means no test through the code's normal inputs can tell the mutant from the original. Give the
+  reason in one line with `--why`; code-hygiene refuses `equivalent` without it.
+  - Normal inputs are the documented entry points: CLI arguments, files, environment settings, the output of
+    external tools (a fake tool set through a documented setting counts), and the parameters of an exported
+    function.
+  - The test must see the difference where the program or a caller reads it: a return value, a thrown error, a
+    written file, or printed text.
+  - Replacing built-ins or mocking library methods does not count. Looking at an object's keys (`in`, key
+    lists) does not count unless production code reads them.
+  - An exported function that no CLI path calls is still a normal input. A mutant there is `hard-to-reach` at
+    most, never `equivalent`, and a direct call is often a one-line test.
 - `hard-to-reach` is a cost reason ("a test is possible but too costly"), not a noise reason. Say so honestly; do
   not call a reachable mutant equivalent.
 - After 3 tests that fail to kill a mutant, stop and answer `not-useful` with a reason.
