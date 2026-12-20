@@ -35,13 +35,24 @@ children: no memory tools, no memory guidance, no intercom, no guardrails (pi-su
 `missing`.
 
 `memory-block.test.ts` proves the block on this machine: it loads the real `extension-isolated.ts` with a fake Pi API
-and runs each way in through nono. Each one fails: `cat`, `head`, `rg`, `grep -r`, `find`, `ls`, python and node on
-the ledger, pages, sealed docs, evidence, `INDEX.md`, `START_HERE.md`, `ASKS.md`, working memories and memory
-worktrees; `git` on the memory repo or a source repo; a symlink in the review folder; `~/src`, `~/.pi`, pi-subagents
-state, `/tmp` and `$TMPDIR`; the `mem` CLI; `gh`, `curl` and git over https; Pi's own file, memory and messaging
-tools. `MEM_*` variables are gone from the environment, and bash is off when a `mem_*` tool is loaded. Its control
-shows the reviewer can still read its review folder, run `rg` and write its scratch folder. Run it after a change to
-`~/src/memory/src/probe/` or to nono:
+and runs each way in through nono. Each one fails, and its error must come from the sandbox (not from nono failing
+to start) and name the refused path:
+- `cat`, `head`, python and node on a ledger file, `INDEX.md`, `START_HERE.md`, `ASKS.md`, the saturation working
+  memory and a page;
+- `ls`, `rg`, `grep -r` and `find` on the ledger, pages, sealed docs, evidence and memory worktrees;
+- `git` on the memory repo (also with `--git-dir`) and on a source repo, each shown to work outside the sandbox;
+- a file symlink and a folder symlink in the review folder that point into memory;
+- `~/src`, `~/.pi`, `~/.pi/agent/sessions`, pi-subagents state, `/tmp` and `$TMPDIR`, with planted canaries;
+- the `mem` CLI by name and by path (refused by the policy), and through a name or path the policy cannot see
+  (fails inside the sandbox);
+- `gh` (refused); `curl` and git over https (cannot connect, checked only when the machine itself can reach
+  github.com);
+- Pi's own file, memory and messaging tools.
+
+`MEM_*` variables and `~/.pi` or memory PATH entries are gone from the environment, and bash is off when a `mem_*`
+tool is loaded. Its controls show that `cat`, `head`, `rg`, `grep -r`, `ls`, `find`, `git`, python and node work on
+the review folder, and that the scratch folder is writable. Run it after a change to `~/src/memory/src/probe/` or to
+nono:
 
 ```bash
 perl -e 'alarm 600; exec @ARGV' node --test ~/.pi/agent/skills/saturation-review/memory-block.test.ts
@@ -82,7 +93,10 @@ It prints one line: a new folder made with `mktemp -d`, outside `~/src` and `~/.
 - `change.diff`: the diff from the merge base of base and head to head.
 - `CHANGE.md`: a copy of `<change.md>`.
 - `READ-TOKEN`: 16 random hex digits. Pass them to the loop as `readToken`. A reviewer must read the file and return
-  the token, so a round in which the reviewer could not read the review folder never counts as quiet.
+  the token, so a round in which the reviewer could not read the review folder never counts as quiet. Each task tells
+  the reviewer to read it, and the output schema refuses a `reviewed` result without 16 hex digits, so a reviewer that
+  skipped it is told to read it before its result is taken. (In pilot batch 1, before this, reviewers often skipped
+  it after round 1.)
 
 For the memory repo, or any repo whose base or head holds `ledger/` or `ASKS.md` (so a clone of it too), it leaves
 out `ledger`, `pages`, `sealed`, `agents`, `ASKS.md`, `INDEX.md`, `START_HERE.md` and `docs/fleet-backlog.md`. Name
@@ -100,8 +114,11 @@ It refuses, with exit 1 and a message, when:
   `.worktrees` (in any letter case), which the loop would refuse;
 - base and head share no history in a shallow clone: fetch more history first.
 
-When the copy differs from a commit, the script lists the paths that are in only one of them. Pass one name of each
-clashing pair as an excluded path, or make the copy on a case-sensitive volume.
+When the copy differs from a commit, the script lists each group of paths or folders that fold to the same name
+(letter case, including `ß`/`SS` and `σ`/`ς`, or Unicode form), exactly as stored, two spaces between names, at most 20
+groups. Pass one name of each group as an excluded path, or make the copy on a case-sensitive volume. If it finds no
+group, it lists the paths in only one of the two and asks for a report. A name that is not valid UTF-8 cannot be
+checked out on APFS at all: git says "Illegal byte sequence".
 
 Symlinks are copied as they are in the commit, also when they point outside the tree. The reviewer sandbox refuses
 reads through them (`memory-block.test.ts` checks a symlink to the memory folder).
@@ -131,13 +148,16 @@ A reviewer may set its own `model`, which wins over the run's: for example a cap
 small one for `agent-use`. When every reviewer has its own `model`, the run's `model` is optional.
 
 The reviewer agent sets `thinking: high`. A bare `provider/id` keeps it; a suffix such as `:low` or `:medium` replaces
-it (pi-subagents: the suffix overrides the agent's thinking default). Lower thinking costs less.
+it (pi-subagents: the suffix overrides the agent's thinking default). Lower thinking costs less. The loop refuses a
+letters-only suffix within two edits of a level, or a shortened level (`:hgih`, `:medim`, `:med`), and names the
+nearest level.
 
 Check the model before you start: the loop checks only the form of the id. An unknown id fails when each child
-starts, so every reviewer ends `failing` after `maxMissingInARow` rounds:
+starts, so every reviewer ends `failing` after `maxMissingInARow` rounds. Drop any `:level` suffix and look for the
+exact provider and id (one line means it exists):
 
 ```bash
-pi --list-models | grep -w '<id without the provider>'
+pi --list-models | awk '$1 == "anthropic" && $2 == "claude-sonnet-5-5"'
 ```
 
 ### K and maxRounds

@@ -107,9 +107,26 @@ export GIT_AUTHOR_NAME=review GIT_AUTHOR_EMAIL=review@localhost GIT_COMMITTER_NA
 export GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z
 
 clash() {
-  echo "make-review-copy: the copy of $2 ($1) differs from the commit: paths that differ only in letter case or Unicode form cannot sit side by side in a macOS folder. Paths in only one of them (< commit, > copy):" >&2
-  diff <(files_of --name-only "$empty_tree" "$1" -- "${pathspec[@]}" | LC_ALL=C sort) <(git -C "$tree" ls-files | LC_ALL=C sort) | grep "^[<>]" | head -20 >&2 || true
-  fail "pass one name of each clashing pair as an excluded path, or make the copy on a case-sensitive volume"
+  local pairs
+  pairs=$(files_of -z --name-only "$empty_tree" "$1" -- "${pathspec[@]}" | perl -0 -Mfeature=fc -MEncode -MUnicode::Normalize -ne '
+    chomp; my @part = split m{/}, $_, -1;
+    for my $i (0 .. $#part) {
+      my $raw = join "/", @part[0 .. $i];
+      $g{ encode("UTF-8", NFD(fc(NFD(decode("UTF-8", $raw))))) }{$raw} = 1;
+    }
+    END {
+      my @c = grep { keys %$_ > 1 } map { $g{$_} } sort keys %g;
+      print join("  ", sort keys %$_), "\n" for @c[0 .. ($#c < 19 ? $#c : 19)];
+      print "... and ", @c - 20, " more\n" if @c > 20;
+    }')
+  if [ -z "$pairs" ]; then
+    echo "make-review-copy: the copy of $2 ($1) differs from the commit. Paths in only one of them (< commit, > copy):" >&2
+    diff <(files_of --name-only "$empty_tree" "$1" -- "${pathspec[@]}" | LC_ALL=C sort) <(git -C "$tree" ls-files | LC_ALL=C sort) | grep "^[<>]" | head -20 >&2 || true
+    fail "no two paths fold to the same name here, so this is a clash the script does not recognise or a mode or content difference; exclude one name of each pair above, or make the copy on a case-sensitive volume, and report it with the repo and both commits"
+  fi
+  echo "make-review-copy: the copy of $2 ($1) differs from the commit: these paths (two spaces between names) differ only in letter case or Unicode form and cannot sit side by side in a macOS folder:" >&2
+  printf '%s\n' "$pairs" >&2
+  fail "pass one name of each clashing group as an excluded path, exactly as printed above, or make the copy on a case-sensitive volume"
 }
 
 snapshot() {
