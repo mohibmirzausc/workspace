@@ -14,6 +14,8 @@ const IDENTITY_ENV = ["MEM_AGENT", "MEM_SESSION", "PI_SESSION_ID", "PI_SUBAGENT_
 const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !IDENTITY_ENV.includes(k)));
 const cliWith = (env: NodeJS.ProcessEnv, cwd: string, ...args: string[]) =>
   spawnSync(process.execPath, ["--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI, ...args], { cwd, encoding: "utf8", env: { ...cleanEnv(), CODE_HYGIENE_LOG: scratchLog(), ...env } });
+const cliWithoutNetwork = (env: NodeJS.ProcessEnv, cwd: string, ...args: string[]) =>
+  spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)(deny network*)", process.execPath, "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", CLI, ...args], { cwd, encoding: "utf8", env: { ...cleanEnv(), CODE_HYGIENE_LOG: scratchLog(), ...env } });
 const cli = (cwd: string, ...args: string[]) => cliWith({}, cwd, ...args);
 const logLines = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 
@@ -928,6 +930,18 @@ describe("Go dead code", () => {
     assert.deepEqual(r.details!.dead[0], { file: "cmd/app/main.go", line: 7, name: "deadMain" });
   });
 
+  it("runs deadcode without its own sandbox only when the shell is already sandboxed with no network", () => {
+    const json = `echo '[{"Name":"main","Funcs":[{"Name":"deadMain","Position":{"File":"cmd/app/main.go","Line":7},"Generated":false}]}]'`;
+    const offline = sandboxedOnce("deadcode", json);
+    const report = JSON.parse(cliWithoutNetwork({ CODE_HYGIENE_DEADCODE: offline.bin, PATH: process.env.PATH }, repo(goModule()), "--json").stdout) as ReturnType<typeof runHygiene>;
+    assert.deepEqual(deadNotes(report), ["dead: cmd/app/main.go:7 deadMain"]);
+    assert.deepEqual(offline.calls(), ["refused", "ran"]);
+    const online = sandboxedOnce("deadcode", json);
+    const r = runHygiene({ cwd: repo(goModule()), env: { ...process.env, CODE_HYGIENE_DEADCODE: online.bin } });
+    assert.ok(r.notes.includes("deadcode not checked in the repo root: this shell is already sandboxed but can reach the network, so deadcode's no-network sandbox cannot start. Not a failure; nothing to do."), r.notes.join("\n"));
+    assert.deepEqual(online.calls(), ["refused"]);
+  });
+
   it("never fails the check, and reports the count in the verdict, --json and the run log", needsDeadcode, () => {
     const dir = repo(goModule());
     const log = scratchLog();
@@ -1122,6 +1136,14 @@ const deep = (name: string, acc = "out", item = "x") => `export function ${name}
   return ${acc};
 }
 `;
+
+function sandboxedOnce(name: string, output: string) {
+  const dir = mkdtempSync(join(tmpdir(), `code-hygiene-nested-${name}-`));
+  const bin = join(dir, name);
+  writeFileSync(bin, `#!/bin/sh\nif [ ! -e ${dir}/refused ]; then touch ${dir}/refused; echo refused >> ${dir}/calls; echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71; fi\necho ran >> ${dir}/calls\n${output}\n`);
+  chmodSync(bin, 0o755);
+  return { bin, calls: () => readFileSync(join(dir, "calls"), "utf8").trim().split("\n") };
+}
 
 function fakeQlty(body: string): string {
   const dir = mkdtempSync(join(tmpdir(), "code-hygiene-fake-qlty-"));
@@ -1410,10 +1432,17 @@ describe("qlty smells", () => {
     assert.match(readFileSync(join(bin, "calls"), "utf8"), /^init -q$/m);
   });
 
-  it("says plainly when the shell is already sandboxed", () => {
+  it("does not run qlty when the shell is already sandboxed but can still reach the network, and says why", () => {
     const qlty = fakeQlty("echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71");
     const r = runHygiene({ cwd: repo({ "src/a.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
-    assert.match(r.notes.join("\n"), /^qlty smells not checked: this shell is already sandboxed, so qlty's no-network sandbox cannot start\. Not a failure; nothing to do\.$/m);
+    assert.match(r.notes.join("\n"), /^qlty smells not checked: this shell is already sandboxed but can reach the network, so qlty's no-network sandbox cannot start\. Not a failure; nothing to do\.$/m);
+  });
+
+  it("runs qlty without its own sandbox when the shell is already sandboxed with no network", () => {
+    const tool = sandboxedOnce("qlty", `printf '{"runs":[{"results":[{"ruleId":"qlty:function-complexity","message":{"text":"Function with high complexity (count = 35): route"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"src/a.ts"},"region":{"startLine":1,"endLine":25}}}]}]}]}'`);
+    const report = JSON.parse(cliWithoutNetwork({ CODE_HYGIENE_QLTY: tool.bin }, repo({ "src/a.ts": deep("route") }), "--json").stdout) as ReturnType<typeof runHygiene>;
+    assert.ok(report.notes.includes("smell: src/a.ts:1-25 [function-complexity] Function with high complexity (count = 35): route"), report.notes.join("\n"));
+    assert.deepEqual(tool.calls(), ["refused", "ran"]);
   });
 
   it("refuses a relative CODE_HYGIENE_QLTY", () => {
