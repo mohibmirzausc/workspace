@@ -168,9 +168,22 @@ parallel: two children returned 29 and 13, both correct, with overlapping
           runtimes (11.6s / 13.1s) -- genuinely concurrent, not sequential
 ```
 
-It registers `subagents_enable`, `subagent_supervisor` and `bg_wait`. The
-full `subagent` schema only loads *after* activation, so it costs almost no
-context until used — the same economics that make MCP expensive.
+Since 0.91 it registers nine small tools: `subagent` (starts children only),
+`subagent_status`, `subagent_resume`, `subagent_stop`, `subagent_steer`,
+`subagent_wait`, `subagent_reply`, `subagent_agents` and `subagent_workflow`.
+`subagents_enable`, `subagent_supervisor`, `bg_wait` and the `pi-subagents`
+skill are gone, and calls in the old shape (`subagent({ action })`,
+`subagent({ workflow })`) are refused with the name of the new tool. Our
+sessions have codemode on, so only `subagent` and `subagent_wait` are tools of
+their own; a session calls the other seven inside a `codemode` script
+(`await tools.subagent_status({ id })`). Measured on 2026-12-22 with a
+headless Pi: a scout child, a probe-reviewer child and a codemode
+`subagent_workflow` all completed.
+
+The `scout`, `worker` and `delegate` overrides list `mem_log` and `mem_ask`.
+0.91 fails a child whose tools are not all present, so in a session started
+with `MEM_DISABLE=1` (no memory tools) those three agents fail with
+"requested unavailable child tools: mem_log, mem_ask".
 
 Agent definitions are markdown with `name`/`description` frontmatter: a
 superset of Claude's `.claude/agents/*.md`, adding `tools`, `thinking` and

@@ -189,9 +189,11 @@ add up to more than 64 (four lenses: at most 16 each).
 
 ## 4. Run the loop
 
+Call it inside a `codemode` script (with codemode on, `subagent_workflow` is not a tool of its own):
+
 ```js
-subagent({
-  workflow: "/Users/<you>/.pi/agent/skills/saturation-review/saturation-loop.js",
+return await tools.subagent_workflow({
+  file: "/Users/<you>/.pi/agent/skills/saturation-review/saturation-loop.js",
   async: true,
   args: {
     reviewFolder: "<the folder make-review-copy.sh printed>",
@@ -205,6 +207,7 @@ subagent({
 ```
 
 - The workflow path must be absolute: pi-subagents does not expand `~`.
+- Before pi-subagents 0.91 this was `subagent({ workflow: "<path>", … })`; 0.91 refuses that shape.
 - `reviewFolder` must be the exact folder the copy script printed (`…/saturation-review.XXXXXX`). The loop refuses
   any other folder, because it becomes every reviewer's readable working folder.
 - Use `async: true`. A run can take dozens of reviewer rounds, one after another per reviewer. pi-subagents wakes
