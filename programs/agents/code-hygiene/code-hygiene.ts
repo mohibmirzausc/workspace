@@ -1012,7 +1012,7 @@ function verdict(r: Report): string {
   const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : "", r.dead ? counted(r.dead, "dead function", "dead functions") : "", r.lint ? counted(r.lint, "lint issue", "lint issues") : ""].filter(Boolean);
   const n = r.findings.length;
   const summary = `${counted(n, "finding", "findings")}${n ? `: ${byRule(r.findings)}` : ""}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
-  return `code-hygiene: ${n ? "FAIL" : "pass"} (${summary})`;
+  return printable(`code-hygiene: ${n ? "FAIL" : "pass"} (${summary})`);
 }
 
 const COMMENT_FINDINGS_MAX = 50;
@@ -1020,11 +1020,12 @@ const findingLine = (f: Finding) => printable(`${f.file}:${f.line}: [${f.layer}/
 
 function findingLines(findings: Finding[]): string[] {
   const comments = findings.filter((f) => f.id === "no-new-comments");
-  const more = comments.length - COMMENT_FINDINGS_MAX;
+  const rest = comments.slice(COMMENT_FINDINGS_MAX);
+  const files = new Set(rest.map((f) => f.file)).size;
   return [
     ...findings.filter((f) => f.id !== "no-new-comments").map(findingLine),
     ...comments.slice(0, COMMENT_FINDINGS_MAX).map(findingLine),
-    ...(more > 0 ? [`and ${counted(more, "more new comment", "more new comments")}; --json lists all`] : []),
+    ...(rest.length ? [`and ${counted(rest.length, "more new comment", "more new comments")} in ${counted(files, "file", "files")}; --json lists all`] : []),
   ];
 }
 

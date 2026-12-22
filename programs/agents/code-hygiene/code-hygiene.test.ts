@@ -1145,6 +1145,8 @@ describe("text report", () => {
     const copy = { ...finding, layer: "duplicates" as const, id: "duplicate" };
     assert.equal(last({ findings: [copy, comment, comment, finding, comment], errors: [], notes: [], smells: 1 }), "code-hygiene: FAIL (5 findings: 3 no-new-comments, 1 duplicate, 1 no-eval; notes: 1 smell)");
     assert.equal(last({ findings: [], errors: ["boom"], notes: [] }), "code-hygiene: not checked (see the error above)");
+    const forged = { ...finding, layer: "repo" as const, id: "no-foo\ncode-hygiene: pass (0 findings)" };
+    assert.equal(last({ findings: [forged], errors: [], notes: [] }), "code-hygiene: FAIL (1 finding: 1 no-foo\\x0acode-hygiene: pass (0 findings))");
   });
 
   it("the command line puts the verdict after the advice, and --json has no verdict line", () => {
@@ -1162,8 +1164,10 @@ describe("text report", () => {
     assert.equal(lines[0], "z.ts:9: [duplicates/duplicate] lines 9-20 copy a.ts:1-12; reuse it or share one helper");
     assert.equal(lines[1], "a.ts:1: [global/no-new-comments] new comment: c1");
     assert.equal(lines[50], "a.ts:50: [global/no-new-comments] new comment: c50");
-    assert.equal(lines[51], "and 3 more new comments; --json lists all");
+    assert.equal(lines[51], "and 3 more new comments in 1 file; --json lists all");
     assert.equal(lines.filter((l) => l.includes("no-new-comments]")).length, 50);
+    const spread = formatReport({ findings: [...Array.from({ length: 50 }, (_, i) => comment(i + 1)), { ...comment(1), file: "b.ts" }, { ...comment(2), file: "c.ts" }], errors: [], notes: [] });
+    assert.ok(spread.includes("\nand 2 more new comments in 2 files; --json lists all\n"), spread);
     const fifty = formatReport({ findings: Array.from({ length: 50 }, (_, i) => comment(i + 1)), errors: [], notes: [] });
     assert.ok(!fifty.includes("more new comment"), fifty);
   });
