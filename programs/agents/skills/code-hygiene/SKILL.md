@@ -24,12 +24,17 @@ change adds, against two layers of rules:
 - **global** rules in `~/src/workspace/programs/agents/code-hygiene/` (true in any project);
 - **repo** rules, if the repo has an `sgconfig.yml` (rules) or a `.jscpd.json` (copy settings); each works alone.
 
-It also reports any added lines that copy existing code, with both places. `--base` includes untracked files.
+It also reports any added lines that copy existing code, with both places, and every comment your change adds
+(`no-new-comments`). The comment check covers every added line in every file, tests and `.tsx` included, because
+the team rule bans comments in all code. `--base` includes untracked files.
 `--staged` refuses files that also have unstaged edits: stage them, or use `--base`.
 
 The last line of the text report is always the verdict (`--json` has none), for example `code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)`.
 To check, run it once and read the exit code or that line; do not run it again just to filter the output. Full
-mode prints only the 10 largest copies and smells; `code-hygiene --json` has all of them in `details`.
+mode prints only the 10 largest copies and smells; `code-hygiene --json` has all of them in `details`. With
+`--base` or `--staged`, copies are findings: `--json` lists them in `findings` (id `duplicate`, with `other`), and
+`details.copies` is empty. The weaker smells that the text hides are in no `--json` field unless you add
+`--all-smells`.
 
 - Exit 0: no findings. Notes (`note:` lines) may still be printed; they are not failures.
 - Exit 1: findings. Fix them. Findings are only on lines your change adds; old code is not yours.
@@ -43,9 +48,12 @@ mode prints only the 10 largest copies and smells; `code-hygiene --json` has all
 If the repo has its own check (for example `npm run check` in `~/src/memory`), run that too. Do not raise a
 threshold, add `ignore` entries (in `.jscpd.json` or `.code-hygiene.json`), delete or weaken a rule, or switch a rule off
 in `.code-hygiene.json` to pass: fix the code. `.code-hygiene.json` `ignore` is only for folders that are not
-maintained code (records, agent evidence, vendored copies committed on purpose); the repo owner adds it. If a finding looks wrong, tell the user. For each copy: reuse
+maintained code (records, agent evidence, vendored copies committed on purpose); the repo owner adds it. For each copy: reuse
 the existing helper, or move both copies into one shared helper. Two copies that already differ in behaviour are a
-finding. Report the difference; do not pick one in silence.
+finding. Report the difference; do not pick one in silence. A copy of a usual shape (the same columns in many
+database tables, the same fields in many types) is still a copy: share it if the language lets you (for example one
+object of columns spread into each table). If a finding still looks wrong, tell the user; that is the only way to
+mark it, because you may not add an `ignore` entry or switch the check off yourself.
 
 Plain `jscpd` still works for a quick look: `jscpd --silent --min-tokens 30 --max-lines 100000 src`. Nix needs
 `--formats-exts nix:nix`. Without `--max-lines`, jscpd skips files over 1000 lines.
@@ -162,10 +170,12 @@ workspace PR):
   and Elixir. In Rust, an item under `#[cfg(test)]` (also `all(test, …)` and `any(test, feature = "…")`) counts as test code: a copy between two test modules is not
   reported, but a copy from test code into normal code is.
 - Plain jscpd output ends with advertising lines; ignore them. `code-hygiene` hides them.
-- code-hygiene skips tests, fixtures, `.worktrees/` and git-ignored files, but not other dot folders. A repo that
+- The copy and smell checks skip tests, fixtures, `.worktrees/` and git-ignored files, but not other dot folders.
+  The comment check and the rules do not skip tests. A repo that
   keeps reference copies (for example under `.planning/`) needs an `ignore` entry in its `.code-hygiene.json` (it
   skips rules, copies and smells), added by the repo owner.
 - The global rules catch the usual ways to write a call, not every one (a namespace import such as `cp.exec` gets
-  past them). Rules check `.ts` and `.js` files, not `.tsx`.
+  past them). The ast-grep rules check `.ts` and `.js` files, not `.tsx`. The comment check is not an ast-grep
+  rule and covers every file.
 - ast-grep from Nix may be older than the npm version a repo pins; rules that use only `pattern`, `kind`,
   `has`, `any`, `all` and `constraints` work in both.
