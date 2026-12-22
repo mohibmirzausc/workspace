@@ -938,7 +938,7 @@ describe("Go dead code", () => {
     assert.deepEqual(offline.calls(), ["refused", "ran"]);
     const online = sandboxedOnce("deadcode", json);
     const r = runHygiene({ cwd: repo(goModule()), env: { ...process.env, CODE_HYGIENE_DEADCODE: online.bin } });
-    assert.ok(r.notes.includes("deadcode not checked in the repo root: this shell is already sandboxed but can reach the network, so deadcode's no-network sandbox cannot start. Not a failure; nothing to do."), r.notes.join("\n"));
+    assert.ok(r.notes.includes("deadcode not checked in the repo root: this shell is already sandboxed and its network is not shown to be blocked, so deadcode's no-network sandbox cannot start. Not a failure; nothing to do."), r.notes.join("\n"));
     assert.deepEqual(online.calls(), ["refused"]);
   });
 
@@ -1432,10 +1432,10 @@ describe("qlty smells", () => {
     assert.match(readFileSync(join(bin, "calls"), "utf8"), /^init -q$/m);
   });
 
-  it("does not run qlty when the shell is already sandboxed but can still reach the network, and says why", () => {
+  it("does not run qlty when the shell is already sandboxed but its network is not shown to be blocked, and says why", () => {
     const qlty = fakeQlty("echo 'sandbox-exec: sandbox_apply: Operation not permitted' >&2; exit 71");
     const r = runHygiene({ cwd: repo({ "src/a.ts": deep("route") }), env: withQlty({ CODE_HYGIENE_QLTY: qlty }) });
-    assert.match(r.notes.join("\n"), /^qlty smells not checked: this shell is already sandboxed but can reach the network, so qlty's no-network sandbox cannot start\. Not a failure; nothing to do\.$/m);
+    assert.match(r.notes.join("\n"), /^qlty smells not checked: this shell is already sandboxed and its network is not shown to be blocked, so qlty's no-network sandbox cannot start\. Not a failure; nothing to do\.$/m);
   });
 
   it("runs qlty without its own sandbox when the shell is already sandboxed with no network", () => {

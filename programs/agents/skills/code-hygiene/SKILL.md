@@ -62,7 +62,7 @@ nesting, long `&&`/`||` chains, many parameters or returns, or `[similar-code]` 
 - Nesting, many returns, whole-file complexity and function complexity under 25 are hidden by default (`weaker smells hidden (…; rarely worth acting on; --all-smells shows them)`); you need not mention them. Use
   `--all-smells` only when you are splitting or restructuring a big file, not on every run.
 - `note: qlty smells not checked: ...` is not a failure. Hygiene was still checked: do not report it as
-  unchecked. (A sandboxed shell that can still reach the network, Linux, or an old install can cause it.)
+  unchecked. (A sandboxed shell whose network is not shown to be blocked, Linux, or an old install can cause it.)
 - Never run qlty yourself, and do not install it: it is safe only inside code-hygiene's no-network sandbox. Do
   not add `"smells"` to `disable` to make notes go away.
 

@@ -39,14 +39,14 @@ const NETWORK_TEST = 'const s = require("node:net").connect(9, "127.0.0.1"); s.o
 
 function networkBlocked(): boolean {
   const r = spawnSync(process.execPath, ["-e", NETWORK_TEST], { encoding: "utf8", timeout: 5_000, env: {} });
-  return r.stdout.trim() === "EPERM";
+  return r.stdout?.trim() === "EPERM";
 }
 
 function withoutNetwork(tool: string, bin: string, args: string[], opts: SpawnSyncOptionsWithStringEncoding): SpawnSyncReturns<string> | string {
   const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, bin, ...args], opts);
   if (r.status !== 71 || !/sandbox_apply/.test(r.stderr ?? "")) return r;
   if (networkBlocked()) return spawnSync(bin, args, opts);
-  return `this shell is already sandboxed but can reach the network, so ${tool}'s no-network sandbox cannot start. Not a failure; nothing to do.`;
+  return `this shell is already sandboxed and its network is not shown to be blocked, so ${tool}'s no-network sandbox cannot start. Not a failure; nothing to do.`;
 }
 const JSCPD_KEYS = new Set(["path", "pattern", "ignore", "format", "formatsExts", "minTokens", "minLines", "maxLines", "maxSize", "threshold", "mode", "gitignore", "absolute", "ignorePattern", "noSymlinks", "skipLocal", "reporters", "silent", "output"]);
 const JSCPD_LIMITS = { maxLines: 100000, maxSize: "10mb" };
