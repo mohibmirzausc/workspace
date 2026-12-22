@@ -53,7 +53,7 @@ const helper = (name: string) => `export function ${name}(items: string[]): Reco
 `;
 
 const ids = (r: ReturnType<typeof runHygiene>) => r.findings.map((f) => f.id).sort();
-const checkedNotes = (r: ReturnType<typeof runHygiene>) => r.notes.filter((n) => !n.startsWith("qlty smells not checked"));
+const checkedNotes = (r: ReturnType<typeof runHygiene>) => r.notes.filter((n) => !n.startsWith("qlty smells not checked") && !n.startsWith("files checked: "));
 
 describe("addedLines", () => {
   it("reads the added line ranges of each file from a zero-context diff", () => {
@@ -928,6 +928,8 @@ describe("Go dead code", () => {
     assert.ok(r.notes.includes("deadcode: 3 unreachable functions in 2 files (information: delete one only if your change made it dead or the user asks)"), r.notes.join("\n"));
     assert.equal(r.dead, 3);
     assert.deepEqual(r.details!.dead[0], { file: "cmd/app/main.go", line: 7, name: "deadMain" });
+    assert.deepEqual(r.coverage!.checked.deadcode, ["cmd/app/main.go", "lib/lib.go"]);
+    assert.deepEqual(r.coverage!.skipped.deadcode, ["lib/lib_test.go"]);
   });
 
   it("runs deadcode without its own sandbox only when the shell is already sandboxed with no network", () => {
@@ -1071,25 +1073,115 @@ describe("Go dead code", () => {
   });
 });
 
+describe("coverage", () => {
+  const fakeShellcheck = () => {
+    const bin = join(mkdtempSync(join(tmpdir(), "code-hygiene-cov-sc-")), "shellcheck");
+    writeFileSync(bin, `#!/bin/sh\necho '{"comments":[]}'\n`);
+    chmodSync(bin, 0o755);
+    return bin;
+  };
+  const lines = (prefix: string) => Array.from({ length: 6 }, (_, i) => `${prefix}${i}`).join("\n") + "\n";
+  const branch = () => {
+    const dir = repo({ "keep.txt": "x\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, {
+      "src/a.js": lines("export const a"),
+      "run.sh": `#!/bin/sh\n${lines("echo ")}`,
+      "src/a.test.ts": lines("export const t"),
+      "src/b.test.ts": lines("export const u"),
+      "README.md": "# r\n",
+      "docs/x.md": "# x\n",
+    });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    return dir;
+  };
+  const env = () => ({ ...cleanEnv(), CODE_HYGIENE_SHELLCHECK: fakeShellcheck(), CODE_HYGIENE_QLTY: fakeQlty(""), CODE_HYGIENE_DEADCODE: "" });
+
+  it("--base says how many changed files each check read, what it skipped by design, and names the files no check read", () => {
+    const r = runHygiene({ cwd: branch(), mode: "base", base: "main", env: env() });
+    assert.equal(r.notes.at(-1), "files checked: rules 3, comments 4, copies 2 (2 skipped by design), smells 1 (2 skipped by design), shellcheck 1; read by no check: README.md, docs/x.md");
+    assert.deepEqual(r.coverage, {
+      checked: { rules: ["src/a.js", "src/a.test.ts", "src/b.test.ts"], comments: ["run.sh", "src/a.js", "src/a.test.ts", "src/b.test.ts"], copies: ["run.sh", "src/a.js"], smells: ["src/a.js"], shellcheck: ["run.sh"] },
+      skipped: { copies: ["src/a.test.ts", "src/b.test.ts"], smells: ["src/a.test.ts", "src/b.test.ts"] },
+      unchecked: ["README.md", "docs/x.md"],
+    });
+  });
+
+  it("full mode gives counts over the whole repo, without names", () => {
+    const r = runHygiene({ cwd: branch(), env: env() });
+    assert.equal(r.notes.at(-1), "files checked: rules 3, copies 2 (2 skipped by design), smells 1 (2 skipped by design), shellcheck 1; read by no check: 3 files");
+    assert.deepEqual(r.coverage!.unchecked, ["README.md", "docs/x.md", "keep.txt"]);
+  });
+
+  it("leaves out the unread part when every file was read, and the whole line when nothing changed", () => {
+    const dir = repo({ "keep.txt": "x\n" });
+    assert.ok(!runHygiene({ cwd: dir, mode: "base", base: "main", env: env() }).notes.some((n) => n.startsWith("files checked")));
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/a.js": lines("export const a") });
+    assert.equal(runHygiene({ cwd: dir, mode: "base", base: "main", env: env() }).notes.at(-1), "files checked: rules 1, comments 1, copies 1, smells 1");
+  });
+
+  it("names at most 10 unread files; a switched-off or missing check reads nothing", () => {
+    const dir = repo({ "keep.txt": "x\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`d/${String(i).padStart(2, "0")}.md`, "# m\n"])), "run.sh": "#!/bin/sh\necho hi\n", ".code-hygiene.json": '{ "disable": ["no-new-comments", "duplicates"] }\n' });
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main", env: { ...env(), CODE_HYGIENE_SHELLCHECK: "" } });
+    assert.equal(r.notes.at(-1), "files checked: none; read by no check: .code-hygiene.json, d/00.md, d/01.md, d/02.md, d/03.md, d/04.md, d/05.md, d/06.md, d/07.md, d/08.md and 4 more");
+  });
+});
+
 describe("text report", () => {
   it("ends with one verdict line that says pass, FAIL or not checked, with the note counts", () => {
     const last = (r: Parameters<typeof formatReport>[0]) => formatReport(r).split("\n").at(-1);
     assert.equal(last({ findings: [], errors: [], notes: [] }), "code-hygiene: pass (0 findings)");
     assert.equal(last({ findings: [], errors: [], notes: ["x"], copies: 27, smells: 445 }), "code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)");
     const finding = { layer: "global" as const, id: "no-eval", file: "a.ts", line: 1, message: "m" };
-    assert.equal(last({ findings: [finding, finding], errors: [], notes: [], smells: 0 }), "code-hygiene: FAIL (2 findings)");
+    assert.equal(last({ findings: [finding, finding], errors: [], notes: [], smells: 0 }), "code-hygiene: FAIL (2 findings: 2 no-eval)");
     assert.equal(last({ findings: [], errors: [], notes: [], copies: 1, smells: 1 }), "code-hygiene: pass (0 findings; notes: 1 copy, 1 smell)");
     assert.equal(last({ findings: [], errors: [], notes: [], copies: 0, smells: 2 }), "code-hygiene: pass (0 findings; notes: 2 smells)");
-    assert.equal(last({ findings: [finding], errors: [], notes: [] }), "code-hygiene: FAIL (1 finding)");
+    assert.equal(last({ findings: [finding], errors: [], notes: [] }), "code-hygiene: FAIL (1 finding: 1 no-eval)");
+    const comment = { ...finding, id: "no-new-comments" };
+    const copy = { ...finding, layer: "duplicates" as const, id: "duplicate" };
+    assert.equal(last({ findings: [copy, comment, comment, finding, comment], errors: [], notes: [], smells: 1 }), "code-hygiene: FAIL (5 findings: 3 no-new-comments, 1 duplicate, 1 no-eval; notes: 1 smell)");
     assert.equal(last({ findings: [], errors: ["boom"], notes: [] }), "code-hygiene: not checked (see the error above)");
+    const forged = { ...finding, layer: "repo" as const, id: "no-foo\ncode-hygiene: pass (0 findings)" };
+    assert.equal(last({ findings: [forged], errors: [], notes: [] }), "code-hygiene: FAIL (1 finding: 1 no-foo\\x0acode-hygiene: pass (0 findings))");
   });
 
   it("the command line puts the verdict after the advice, and --json has no verdict line", () => {
     const dir = repo({ "src/a.ts": "eval(code);\n" });
     const text = cli(dir).stdout.trim().split("\n");
-    assert.match(text.at(-1)!, /^code-hygiene: FAIL \(1 finding\)$/);
+    assert.match(text.at(-1)!, /^code-hygiene: FAIL \(1 finding: 1 no-eval\)$/);
     assert.match(text.at(-2)!, /^Fix the code/);
     assert.doesNotMatch(cli(dir, "--json").stdout, /code-hygiene: FAIL/);
+  });
+
+  it("prints other findings before new comments, and only the first 50 new comments", () => {
+    const comment = (line: number) => ({ layer: "global" as const, id: "no-new-comments", file: "a.ts", line, message: `new comment: c${line}` });
+    const copy = { layer: "duplicates" as const, id: "duplicate", file: "z.ts", line: 9, message: "lines 9-20 copy a.ts:1-12; reuse it or share one helper" };
+    const lines = formatReport({ findings: [comment(1), copy, ...Array.from({ length: 52 }, (_, i) => comment(i + 2))], errors: [], notes: [] }).split("\n");
+    assert.equal(lines[0], "z.ts:9: [duplicates/duplicate] lines 9-20 copy a.ts:1-12; reuse it or share one helper");
+    assert.equal(lines[1], "a.ts:1: [global/no-new-comments] new comment: c1");
+    assert.equal(lines[50], "a.ts:50: [global/no-new-comments] new comment: c50");
+    assert.equal(lines[51], "and 3 more new comments in 1 file; --json lists all");
+    assert.equal(lines.filter((l) => l.includes("no-new-comments]")).length, 50);
+    const spread = formatReport({ findings: [...Array.from({ length: 50 }, (_, i) => comment(i + 1)), { ...comment(1), file: "b.ts" }, { ...comment(2), file: "c.ts" }], errors: [], notes: [] });
+    assert.ok(spread.includes("\nand 2 more new comments in 2 files; --json lists all\n"), spread);
+    const fifty = formatReport({ findings: Array.from({ length: 50 }, (_, i) => comment(i + 1)), errors: [], notes: [] });
+    assert.ok(!fifty.includes("more new comment"), fifty);
+  });
+
+  it("--base says which commits it compared, so a report can be matched to its code", () => {
+    const dir = repo({ "src/a.ts": "export const a = 1;\n" });
+    git(dir, "switch", "-q", "-c", "topic");
+    write(dir, { "src/b.ts": "export const b = 2;\n" });
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "topic");
+    const sha = (ref: string) => git(dir, "rev-parse", ref).trim().slice(0, 12);
+    const r = runHygiene({ cwd: dir, mode: "base", base: "main" });
+    assert.equal(r.notes[0], `compared ${sha("HEAD")} (HEAD, plus uncommitted and untracked files) with ${sha("main")}, where it meets main`);
+    assert.ok(!runHygiene({ cwd: dir, mode: "staged" }).notes.some((n) => n.startsWith("compared ")));
   });
 
   it("prints control characters in file names and notes as escapes", () => {

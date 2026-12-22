@@ -29,7 +29,11 @@ It also reports any added lines that copy existing code, with both places, and e
 the team rule bans comments in all code. `--base` includes untracked files.
 `--staged` refuses files that also have unstaged edits: stage them, or use `--base`.
 
-The last line of the text report is always the verdict (`--json` has none), for example `code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)`.
+The last line of the text report is always the verdict (`--json` has none), for example `code-hygiene: pass (0 findings; notes: 27 copies, 445 smells)`
+or `code-hygiene: FAIL (288 findings: 282 no-new-comments, 6 duplicate)`. The text prints other findings before new
+comments, and only the first 50 new comments; `--json` lists all. The note before the verdict says which files each
+check read, which it skipped by design (tests, for example), and which files no check read. A file that no check
+read was not checked: do not report it as clean.
 To check, run it once and read the exit code or that line; do not run it again just to filter the output. Full
 mode prints only the 10 largest copies and smells; `code-hygiene --json` has all of them in `details`. With
 `--base` or `--staged`, copies are findings: `--json` lists them in `findings` (id `duplicate`, with `other`), and
