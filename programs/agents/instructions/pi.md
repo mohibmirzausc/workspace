@@ -21,6 +21,9 @@ When you launch subagents with pi-subagents:
 
 - Run them in the background (`async: true`, the default). A foreground child runs inside your process
   without extensions: no shared memory and no guardrails.
+- pi-subagents 0.91: `subagent` only starts children. Its other tools (`subagent_status`, `subagent_resume`,
+  `subagent_stop`, `subagent_workflow`, …) are called inside a `codemode` script, because codemode is on:
+  `return await tools.subagent_status({ id: "<run id>" })`. `subagent_wait` replaces `bg_wait`.
 - Name the agent type: `scout` for read-mostly reconnaissance (it returns a context summary), `worker` for
   implementation edits, `delegate` for a small general task. `claude-code`, `codex-exec` and `cursor-agent`
   run an external CLI outside Pi, its extensions and the shared memory: use them only when asked to.
