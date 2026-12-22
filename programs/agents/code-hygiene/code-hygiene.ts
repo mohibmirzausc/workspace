@@ -2,7 +2,7 @@ import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncRetur
 import { accessSync, appendFileSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
-import { addedComments, MAX_BYTES } from "../../pi/extensions/no-comments.ts";
+import { addedComments, MAX_BYTES, syntaxFor } from "../../pi/extensions/no-comments.ts";
 import { answerMutant, answersTable, type KillCheck, type MutantConfig, type MutantReport, type MutantSummary, MUTANTS_ADVICE, mutantsVerdict, readMutantConfig, runMutants, verifyKill } from "./mutants.ts";
 
 export type Mode = "full" | "staged" | "base";
@@ -14,7 +14,8 @@ export type DeadFunc = { file: string; line: number; name: string };
 export type LintIssue = { tool: Linter; file: string; line: number; code: string; level: string; message: string };
 type Linter = "shellcheck" | "hadolint";
 export type Details = { copies: CopyPair[]; smells: Smell[]; dead: DeadFunc[]; lint: LintIssue[] };
-export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; dead?: number; lint?: number; details?: Details };
+export type ReportCoverage = { checked: Record<string, string[]>; skipped: Record<string, string[]>; unchecked: string[] };
+export type Report = { findings: Finding[]; errors: string[]; notes: string[]; base?: string; copies?: number; smells?: number; dead?: number; lint?: number; coverage?: ReportCoverage; details?: Details };
 export type Options = { cwd: string; mode?: Mode; base?: string; env?: NodeJS.ProcessEnv; globalDir?: string; allSmells?: boolean; lintTimeoutMs?: number };
 
 type Ranges = Map<string, [number, number][]>;
@@ -224,15 +225,23 @@ function checkRepoSgconfig(path: string) {
   }
 }
 
-function astGrep(layer: "global" | "repo", config: string, root: string, files: string[] | undefined, env: NodeJS.ProcessEnv, ignore: string[]): Finding[] {
+const INSPECTED_FILE = /^sg: entity\|file\|(.*): language=[^,]*,appliedRuleCount=(\d+)$/;
+
+type AstGrepRun = { root: string; env: NodeJS.ProcessEnv; ignore: string[]; cov: Coverage };
+
+function astGrep(layer: "global" | "repo", config: string, files: string[] | undefined, { root, env, ignore, cov }: AstGrepRun): Finding[] {
   const batches: string[][] = [];
   if (files === undefined) batches.push(["."]);
   else for (let i = 0; i < files.length; i += FILE_BATCH) batches.push(files.slice(i, i + FILE_BATCH));
   const findings: Finding[] = [];
   for (const batch of batches) {
     const globs = files === undefined ? ignore.flatMap((g) => ["--globs", `!/${g}`]) : [];
-    const r = run("ast-grep", ["scan", "-c", config, "--json=stream", ...globs, "--", ...batch], root, env);
-    if (r.status !== 0 && r.status !== 1) throw new SetupError(`ast-grep scan (${layer} rules) failed: ${r.stderr.trim() || `exit ${r.status}`}`);
+    const r = run("ast-grep", ["scan", "-c", config, "--json=stream", "--inspect", "entity", ...globs, "--", ...batch], root, env);
+    if (r.status !== 0 && r.status !== 1) throw new SetupError(`ast-grep scan (${layer} rules) failed: ${r.stderr.trim().split("\n").filter((l) => !l.startsWith("sg: ")).join("\n") || `exit ${r.status}`}`);
+    cover(cov, "rules", r.stderr.split("\n").flatMap((l) => {
+      const m = INSPECTED_FILE.exec(l);
+      return m && m[2] !== "0" ? [m[1]!] : [];
+    }));
     for (const l of r.stdout.split("\n")) {
       if (!l.trim()) continue;
       const m = JSON.parse(l) as { ruleId: string; file: string; message: string; range: { start: { line: number }; end: { line: number } } };
@@ -455,11 +464,17 @@ function sarifPlace(loc: SarifLocation | undefined): Place | undefined {
   return { file: decodeUri(uri), start, end: loc?.physicalLocation?.region?.endLine ?? start };
 }
 
+const copyScanned = (root: string, scan: CopyScan) => [...new Set(Object.values(scan.report?.statistics.formats ?? {}).flatMap((f) => Object.keys(f.sources ?? {}).map(relTo(root))))];
+
+function copyExtensions(settings: Record<string, unknown>): Set<string> {
+  const exts = settings.formatsExts;
+  if (!exts || typeof exts !== "object") return new Set();
+  return new Set(Object.values(exts).flatMap((v) => (Array.isArray(v) ? v.filter((e) => typeof e === "string").map((e) => `.${e}`) : [])));
+}
+
 function smellCandidates(root: string, scan: CopyScan, env: NodeJS.ProcessEnv): { file: string; size: number }[] {
   const tracked = new Set(git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, env).split("\0").filter(Boolean));
-  const rel = relTo(root);
-  const scanned = Object.values(scan.report?.statistics.formats ?? {}).flatMap((f) => Object.keys(f.sources ?? {}).map(rel));
-  return [...new Set(scanned)]
+  return copyScanned(root, scan)
     .filter((f) => tracked.has(f) && SMELL_EXTS.has(extname(f)))
     .flatMap((f) => {
       const st = lstatSync(join(root, f), { throwIfNoEntry: false });
@@ -523,7 +538,7 @@ function keepSmell(x: Smell, ranges: Ranges | undefined, root: string): boolean 
   return x.id === "file-complexity" ? covers(ranges, x.file, 1, lineCount(join(root, x.file))) : touches(ranges, x.file, x.start, x.end);
 }
 
-function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopyScan, env: NodeJS.ProcessEnv, notes: string[], allSmells: boolean, details: Details): number | undefined {
+function smellNotes({ root, ranges, env, notes, details, cov }: NoteContext, scan: () => CopyScan, allSmells: boolean): number | undefined {
   const notChecked = (why: string) => {
     notes.push(`qlty smells not checked: ${why}`);
     return undefined;
@@ -539,12 +554,20 @@ function smellNotes(root: string, ranges: Ranges | undefined, scan: () => CopySc
     throw e;
   }
   const files = candidates.map((c) => c.file);
+  const ran = () => {
+    cover(cov, "smells", files);
+    cov.skippable.set("smells", (f) => SMELL_EXTS.has(extname(f)));
+  };
   if (!files.length && !ranges) notes.push("qlty smells: no files in scope (the copy check's files in a language qlty reads)");
-  if (!files.length || (ranges && !files.some((f) => ranges.has(f)))) return 0;
+  if (!files.length || (ranges && !files.some((f) => ranges.has(f)))) {
+    ran();
+    return 0;
+  }
   const total = candidates.reduce((n, c) => n + c.size, 0);
   if (total > SMELL_TOTAL_MAX) return notChecked(`${files.length} files, ${Math.round(total / 1048576)} MB in scope, over the ${SMELL_TOTAL_MAX / 1048576} MB limit`);
   const result = runQlty(qlty, files, root, onPath("git", env));
   if (typeof result === "string") return notChecked(result);
+  ran();
   const given = new Set(files);
   const inTest = rustTests(root);
   const relevant = result.filter((x) => given.has(x.file) && !inTest(x.file, x.start, x.end) && keepSmell(x, ranges, root));
@@ -587,7 +610,9 @@ function changedRanges(root: string, mode: Mode, ref: string, env: NodeJS.Proces
   const mb = run("git", ["merge-base", "--end-of-options", ref, "HEAD"], root, env);
   if (mb.status !== 0) throw new SetupError(`git merge-base ${ref} HEAD failed: ${mb.stderr.trim() || "no common commit"}`);
   const mergeBase = mb.stdout.trim();
-  if (mergeBase === git(["rev-parse", "HEAD"], root, env).trim()) notes.push(`base ${ref} is at HEAD: only uncommitted lines were checked`);
+  const head = git(["rev-parse", "HEAD"], root, env).trim();
+  notes.push(`compared ${head.slice(0, 12)} (HEAD, plus uncommitted and untracked files) with ${mergeBase.slice(0, 12)}, where it meets ${ref}`);
+  if (mergeBase === head) notes.push(`base ${ref} is at HEAD: only uncommitted lines were checked`);
   const ranges = addedLines(git([...GIT_DIFF, mergeBase], root, env));
   for (const f of git(["ls-files", "--others", "--exclude-standard", "-z"], root, env).split("\0").filter(Boolean)) ranges.set(f, [WHOLE_FILE]);
   return { ranges, from: mergeBase, diff: [mergeBase] };
@@ -616,13 +641,14 @@ function commentLine(lines: string[], comment: string, free: (i: number) => bool
   return exact >= 0 ? exact : lines.findIndex((l, i) => free(i) && l.includes(comment));
 }
 
-function newCommentFindings(root: string, changes: Changes, env: NodeJS.ProcessEnv): Finding[] {
+function newCommentFindings(root: string, changes: Changes, env: NodeJS.ProcessEnv, cov: Coverage): Finding[] {
   const findings: Finding[] = [];
   const renames = renamedFrom(root, changes.diff, env);
   for (const [file, added] of changes.ranges) {
     const st = lstatSync(join(root, file), { throwIfNoEntry: false });
     if (!st?.isFile() || st.size > MAX_BYTES) continue;
     const after = readFileSync(join(root, file), "utf8");
+    if (syntaxFor(file, after)) cover(cov, "comments", [file]);
     const lines = after.split("\n");
     const used = new Set<number>();
     for (const comment of addedComments(textAt(changes.from, renames.get(file) ?? file, root, env), after, file)) {
@@ -670,7 +696,7 @@ function runDeadcode(deadcode: string, go: string, dir: string, env: NodeJS.Proc
   }
 }
 
-type NoteContext = { root: string; ranges: Ranges | undefined; env: NodeJS.ProcessEnv; notes: string[]; details: Details };
+type NoteContext = { root: string; ranges: Ranges | undefined; env: NodeJS.ProcessEnv; notes: string[]; details: Details; cov: Coverage };
 
 function goScope(ctx: NoteContext, skip: (f: string) => boolean): { goFiles: Set<string>; modules: string[] } {
   const tracked = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], ctx.root, ctx.env).split("\0").filter((f) => f && !GO_NOT_CHECKED.test(f) && !skip(f));
@@ -718,6 +744,8 @@ function deadcodeNotes(ctx: NoteContext, skip: (f: string) => boolean): number |
       continue;
     }
     checked++;
+    cover(ctx.cov, "deadcode", [...goFiles].filter((f) => owner(f) === m));
+    ctx.cov.skippable.set("deadcode", (f) => f.endsWith(".go"));
     found.push(...result.map((d) => ({ ...d, file: m === "." ? d.file : `${m}/${d.file}` })).filter((d) => wanted(d.file) && owner(d.file) === m));
   }
   found.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
@@ -861,6 +889,7 @@ function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set
         continue;
       }
       checked++;
+      cover(ctx.cov, tool, files);
       found.push(...result.filter((x) => !ctx.ranges || touches(ctx.ranges, x.file, x.line, end(x))));
     }
   } finally {
@@ -870,6 +899,49 @@ function lintNotes(ctx: NoteContext, skip: (f: string) => boolean, disabled: Set
   ctx.details.lint.push(...found);
   if (found.length) noteLint(found, ctx.ranges, ctx.notes);
   return checked ? found.length : undefined;
+}
+
+type Coverage = { checked: Map<string, Set<string>>; skippable: Map<string, (file: string) => boolean> };
+const CHECKS = ["rules", "comments", "copies", "smells", "deadcode", "shellcheck", "hadolint"];
+const COVERAGE_NAMES_MAX = 10;
+
+function cover(cov: Coverage, check: string, files: Iterable<string>) {
+  const set = cov.checked.get(check) ?? cov.checked.set(check, new Set()).get(check)!;
+  for (const f of files) set.add(f);
+}
+
+function inRepo(root: string, env: NodeJS.ProcessEnv, skip: (f: string) => boolean): string[] {
+  return git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, env)
+    .split("\0")
+    .filter((f) => f && !skip(f) && isRegularFile(join(root, f)));
+}
+
+function coverageOf(cov: Coverage, scope: string[]): ReportCoverage {
+  const files = [...new Set(scope)].sort();
+  const perCheck = (pick: (check: string, file: string) => boolean) =>
+    Object.fromEntries(CHECKS.flatMap((c) => {
+      const chosen = files.filter((f) => pick(c, f));
+      return chosen.length ? [[c, chosen]] : [];
+    }));
+  const read = (c: string, f: string) => cov.checked.get(c)?.has(f) ?? false;
+  const checked = perCheck(read);
+  const skipped = perCheck((c, f) => !read(c, f) && (cov.skippable.get(c)?.(f) ?? false));
+  return { checked, skipped, unchecked: files.filter((f) => !CHECKS.some((c) => read(c, f))) };
+}
+
+function coverageNote(c: ReportCoverage, changed: boolean): string | undefined {
+  const total = new Set([...Object.values(c.checked).flat(), ...c.unchecked]).size;
+  if (!total) return undefined;
+  const parts = CHECKS.filter((k) => c.checked[k] || c.skipped[k]).map((k) => `${k} ${c.checked[k]?.length ?? 0}${c.skipped[k] ? ` (${c.skipped[k].length} skipped by design)` : ""}`);
+  const shown = changed ? c.unchecked.slice(0, COVERAGE_NAMES_MAX).join(", ") + (c.unchecked.length > COVERAGE_NAMES_MAX ? ` and ${c.unchecked.length - COVERAGE_NAMES_MAX} more` : "") : counted(c.unchecked.length, "file", "files");
+  return `files checked: ${parts.length ? parts.join(", ") : "none"}${c.unchecked.length ? `; read by no check: ${shown}` : ""}`;
+}
+
+function noteCoverage(cov: Coverage, changed: string[] | undefined, at: { root: string; env: NodeJS.ProcessEnv; skip: (f: string) => boolean; notes: string[] }): ReportCoverage {
+  const coverage = coverageOf(cov, changed ?? inRepo(at.root, at.env, at.skip));
+  const note = coverageNote(coverage, changed !== undefined);
+  if (note) at.notes.push(note);
+  return coverage;
 }
 
 export function runHygiene(opts: Options): Report {
@@ -895,26 +967,32 @@ export function runHygiene(opts: Options): Report {
     if (existsSync(repoSg)) checkRepoSgconfig(repoSg);
 
     const findings: Finding[] = [];
-    if (!files || files.length) findings.push(...astGrep("global", join(globalDir, "sgconfig.yml"), root, files, env, skipGlobs).filter((f) => !disabled.has(f.id)));
+    const cov: Coverage = { checked: new Map(), skippable: new Map() };
+    const sg = { root, env, ignore: skipGlobs, cov };
+    if (!files || files.length) findings.push(...astGrep("global", join(globalDir, "sgconfig.yml"), files, sg).filter((f) => !disabled.has(f.id)));
     if (existsSync(repoSg)) {
       const t = run("ast-grep", ["test", "--skip-snapshot-tests"], root, env);
       if (t.status !== 0) throw new SetupError(`ast-grep test failed for the repo rules:\n${(t.stdout + t.stderr).trim().split("\n").slice(-15).join("\n")}`);
-      if (!files || files.length) findings.push(...astGrep("repo", repoSg, root, files, env, skipGlobs));
+      if (!files || files.length) findings.push(...astGrep("repo", repoSg, files, sg));
     }
-    if (changes && !disabled.has("no-new-comments")) findings.push(...newCommentFindings(root, changes, env));
+    if (changes && !disabled.has("no-new-comments")) findings.push(...newCommentFindings(root, changes, env, cov));
     let scan: CopyScan | undefined;
     if (!disabled.has("duplicates")) {
       scan = scanCopies(root, globalDir, env, skipGlobs);
       findings.push(...duplicates(scan, root, mode, ranges, notes, base, details));
+      cover(cov, "copies", copyScanned(root, scan));
+      const copyExts = copyExtensions(scan.settings);
+      cov.skippable.set("copies", (f) => copyExts.has(extname(f)));
     }
-    const dead = disabled.has("deadcode") ? undefined : deadcodeNotes({ root, ranges, env, notes, details }, skip);
-    const lint = lintNotes({ root, ranges, env, notes, details }, skip, disabled, opts.lintTimeoutMs ?? LINT_TIMEOUT_MS);
-    const smells = disabled.has("smells") ? undefined : smellNotes(root, ranges, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), env, notes, opts.allSmells ?? false, details);
+    const dead = disabled.has("deadcode") ? undefined : deadcodeNotes({ root, ranges, env, notes, details, cov }, skip);
+    const lint = lintNotes({ root, ranges, env, notes, details, cov }, skip, disabled, opts.lintTimeoutMs ?? LINT_TIMEOUT_MS);
+    const smells = disabled.has("smells") ? undefined : smellNotes({ root, ranges, env, notes, details, cov }, () => scan ?? scanCopies(root, globalDir, env, skipGlobs), opts.allSmells ?? false);
 
     const kept = ranges ? findings.filter((f) => f.layer === "duplicates" || touches(ranges, f.file, f.line, f.endLine ?? f.line)) : findings;
     const sorted = dedupe(kept).sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.id.localeCompare(b.id));
     const copies = mode === "full" && scan ? details.copies.length : undefined;
-    return { findings: sorted, errors: [], notes, ...(mode === "base" ? { base } : {}), ...(copies === undefined ? {} : { copies }), ...(smells === undefined ? {} : { smells }), ...(dead === undefined ? {} : { dead }), ...(lint === undefined ? {} : { lint }), details };
+    const coverage = noteCoverage(cov, files, { root, env, skip, notes });
+    return { findings: sorted, errors: [], notes, coverage, ...(mode === "base" ? { base } : {}), ...(copies === undefined ? {} : { copies }), ...(smells === undefined ? {} : { smells }), ...(dead === undefined ? {} : { dead }), ...(lint === undefined ? {} : { lint }), details };
   } catch (e) {
     if (e instanceof SetupError) return mode === "base" && base ? { findings: [], errors: [e.message], notes, base } : { findings: [], errors: [e.message], notes };
     throw e;
@@ -923,18 +1001,37 @@ export function runHygiene(opts: Options): Report {
 
 const printable = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 
+function byRule(findings: Finding[]): string {
+  const perRule = new Map<string, number>();
+  for (const f of findings) perRule.set(f.id, (perRule.get(f.id) ?? 0) + 1);
+  return [...perRule].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([id, k]) => `${k} ${id}`).join(", ");
+}
+
 function verdict(r: Report): string {
   if (r.errors.length) return "code-hygiene: not checked (see the error above)";
   const counts = [r.copies ? counted(r.copies, "copy", "copies") : "", r.smells ? counted(r.smells, "smell", "smells") : "", r.dead ? counted(r.dead, "dead function", "dead functions") : "", r.lint ? counted(r.lint, "lint issue", "lint issues") : ""].filter(Boolean);
   const n = r.findings.length;
-  const summary = `${counted(n, "finding", "findings")}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
+  const summary = `${counted(n, "finding", "findings")}${n ? `: ${byRule(r.findings)}` : ""}${counts.length ? `; notes: ${counts.join(", ")}` : ""}`;
   return `code-hygiene: ${n ? "FAIL" : "pass"} (${summary})`;
+}
+
+const COMMENT_FINDINGS_MAX = 50;
+const findingLine = (f: Finding) => printable(`${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`);
+
+function findingLines(findings: Finding[]): string[] {
+  const comments = findings.filter((f) => f.id === "no-new-comments");
+  const more = comments.length - COMMENT_FINDINGS_MAX;
+  return [
+    ...findings.filter((f) => f.id !== "no-new-comments").map(findingLine),
+    ...comments.slice(0, COMMENT_FINDINGS_MAX).map(findingLine),
+    ...(more > 0 ? [`and ${counted(more, "more new comment", "more new comments")}; --json lists all`] : []),
+  ];
 }
 
 export function formatReport(r: Report): string {
   const lines = [
     ...r.errors.map((e) => `error: ${e}`),
-    ...r.findings.map((f) => printable(`${f.file}:${f.line}: [${f.layer}/${f.id}] ${f.message}`)),
+    ...findingLines(r.findings),
     ...r.notes.map((n) => `note: ${printable(n)}`),
   ];
   if (!r.errors.length && r.findings.some((f) => f.id !== "no-new-comments")) lines.push(HOW_TO_REACT);
