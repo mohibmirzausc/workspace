@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { accessSync, appendFileSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, matchesGlob, relative } from "node:path";
@@ -35,6 +35,19 @@ const SMELL_FILE_MAX = 1024 * 1024;
 const SMELL_TOTAL_MAX = 256 * 1024 * 1024;
 const NO_NETWORK = "(version 1)(allow default)(deny network*)";
 const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+const NETWORK_TEST = 'const s = require("node:net").connect(9, "127.0.0.1"); s.on("error", (e) => console.log(e.code)); s.on("connect", () => { console.log("open"); s.destroy(); });';
+
+function networkBlocked(): boolean {
+  const r = spawnSync(process.execPath, ["-e", NETWORK_TEST], { encoding: "utf8", timeout: 5_000, env: {} });
+  return r.stdout?.trim() === "EPERM";
+}
+
+function withoutNetwork(tool: string, bin: string, args: string[], opts: SpawnSyncOptionsWithStringEncoding): SpawnSyncReturns<string> | string {
+  const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, bin, ...args], opts);
+  if (r.status !== 71 || !/sandbox_apply/.test(r.stderr ?? "")) return r;
+  if (networkBlocked()) return spawnSync(bin, args, opts);
+  return `this shell is already sandboxed and its network is not shown to be blocked, so ${tool}'s no-network sandbox cannot start. Not a failure; nothing to do.`;
+}
 const JSCPD_KEYS = new Set(["path", "pattern", "ignore", "format", "formatsExts", "minTokens", "minLines", "maxLines", "maxSize", "threshold", "mode", "gitignore", "absolute", "ignorePattern", "noSymlinks", "skipLocal", "reporters", "silent", "output"]);
 const JSCPD_LIMITS = { maxLines: 100000, maxSize: "10mb" };
 const FILE_BATCH = 400;
@@ -470,9 +483,9 @@ function runQlty(qlty: string, files: string[], root: string, git: string): Smel
     const env = { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: work, QLTY_TELEMETRY: "off" };
     const init = spawnSync(git, ["init", "-q"], { cwd: tree, env, encoding: "utf8" });
     if (init.status !== 0) return `git init failed: ${(init.stderr || "").trim()}`;
-    const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, qlty, "smells", "--all", "--sarif", "--no-upgrade-check"], { cwd: tree, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
+    const r = withoutNetwork("qlty", qlty, ["smells", "--all", "--sarif", "--no-upgrade-check"], { cwd: tree, env, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 120_000 });
+    if (typeof r === "string") return r;
     if (r.error) return `could not run qlty: ${r.error.message}`;
-    if (r.status === 71 && /sandbox_apply/.test(r.stderr ?? "")) return "this shell is already sandboxed, so qlty's no-network sandbox cannot start. Not a failure; nothing to do.";
     if (r.status !== 0) return `qlty exited ${r.status}: ${(r.stderr || r.stdout).trim().split("\n").slice(-2).join(" ")}`;
     const sarif = JSON.parse(r.stdout) as Sarif;
     return (sarif.runs?.[0]?.results ?? []).flatMap((x) => {
@@ -638,9 +651,9 @@ type DeadcodeJson = { Name: string; Funcs: { Name: string; Position: { File: str
 function runDeadcode(deadcode: string, go: string, dir: string, env: NodeJS.ProcessEnv): DeadFunc[] | string {
   const passed = Object.fromEntries(["GOPATH", "GOMODCACHE", "GOCACHE"].flatMap((k) => (env[k] ? [[k, env[k]]] : [])));
   const childEnv = { PATH: `${dirname(go)}:/usr/bin:/bin`, HOME: env.HOME ?? homedir(), GOPROXY: "off", GOENV: "off", GOTOOLCHAIN: "local", GOFLAGS: "", GOTELEMETRY: "off", ...passed };
-  const r = spawnSync(SANDBOX_EXEC, ["-p", NO_NETWORK, deadcode, "-test", "-json", "./..."], { cwd: dir, env: childEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
+  const r = withoutNetwork("deadcode", deadcode, ["-test", "-json", "./..."], { cwd: dir, env: childEnv, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 120_000 });
+  if (typeof r === "string") return r;
   if (r.error) return `could not run deadcode: ${r.error.message}`;
-  if (r.status === 71 && /sandbox_apply/.test(r.stderr ?? "")) return "this shell is already sandboxed, so deadcode's no-network sandbox cannot start. Not a failure; nothing to do.";
   const lines = (r.stderr || r.stdout).trim().split("\n");
   const first = lines[0] ?? "";
   const last = lines.at(-1) ?? "";
