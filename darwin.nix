@@ -595,6 +595,7 @@ in
       #
       # auto_updates, so this cask does not pin the version.
       "anarlog"
+      "open-design"
       # Official Mojang launcher (downloads from launcher.mojang.com). The
       # cask is a thin wrapper: the launcher self-updates and pulls game
       # versions itself, so the cask version (2.1.3,1) tracks the LAUNCHER,
