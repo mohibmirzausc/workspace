@@ -643,6 +643,7 @@ in
     ] ++ lib.optionals features.wallspace [
       "wallspace"
     ] ++ lib.optionals (!features.work) [
+      "roblox"
       "tradingview"
     ];
   };
