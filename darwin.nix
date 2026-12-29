@@ -560,6 +560,7 @@ in
       # auto_updates, so this cask does not pin the version.
       "hammerspoon"
       "ticktick"
+      "obsidian"
       "finetune"
       # Meeting transcription, for feeding call context to an agent. MIT,
       # formerly Hyprnote -- the cask is `anarlog`, NOT `hyprnote`, though the
@@ -645,7 +646,6 @@ in
     ] ++ lib.optionals features.wallspace [
       "wallspace"
     ] ++ lib.optionals (!features.work) [
-      "obsidian"
       "roblox"
       "tradingview"
     ];
