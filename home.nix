@@ -519,7 +519,7 @@ in
       fi
     '';
 
-    initExtra = ''
+    initContent = ''
       # Add Nix profile to PATH (needed on Linux)
       if [ -d ~/.nix-profile/bin ]; then
         export PATH="$HOME/.nix-profile/bin:$PATH"
