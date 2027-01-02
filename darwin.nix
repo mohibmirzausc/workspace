@@ -367,6 +367,9 @@ in
       autoUpdate = true;
       upgrade = true;
     };
+    extraConfig = ''
+      cask "thaw", pin: true
+    '';
     # Third-party taps. Must be declared here as well as in `brews` below:
     # onActivation.cleanup = "uninstall" prunes taps that aren't listed, so an
     # undeclared tap would be removed on every switch and re-added on the next.
@@ -556,8 +559,8 @@ in
       # Drives Caps Lock+H to leave a call -- see programs/hammerspoon.nix.
       # auto_updates, so this cask does not pin the version.
       "hammerspoon"
-      "thaw"          # Menu bar manager (Ice fork) for macOS 26+
       "ticktick"
+      "obsidian"
       "finetune"
       # Meeting transcription, for feeding call context to an agent. MIT,
       # formerly Hyprnote -- the cask is `anarlog`, NOT `hyprnote`, though the
